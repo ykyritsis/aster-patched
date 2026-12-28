@@ -5,7 +5,7 @@ My patched build of [Aster](https://github.com/LoZazaMastro/Aster) 1.2.0, for th
 ## Install
 
 1. Install [Aster](https://github.com/LoZazaMastro/Aster/releases) 1.2.0 and open it once.
-2. Download `aster-1.2.0-patched.zip` from this repo's Releases and extract it.
+2. Download `aster-1.2.0-patched.zip` from this repo and extract it.
 3. Run `install.cmd`, allow it, and quit Aster if it's open.
 
 `install.cmd` finds Aster's folder, checks both files and keeps the original as `aster-original.exe`.
