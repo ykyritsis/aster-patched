@@ -1,0 +1,431 @@
+From cb37c1346fa04372f836ec636b5428b65f817206 Mon Sep 17 00:00:00 2001
+From: ykyritsis <ykyritsis@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:21:55 +1100
+Subject: [PATCH] Keep games hidden in Steam hidden in Aster
+
+Reads Steam's own hidden collection (cloud-storage-namespace-1.json and its .modified copy) for the linked or active account. On by default, with a switch in Settings > Library. A game shown again in Aster stays shown.
+---
+ src-tauri/src/aster_backup.rs           |   4 +-
+ src-tauri/src/launcher.rs               |   7 +-
+ src-tauri/src/lib.rs                    |  11 +-
+ src-tauri/src/library/mod.rs            |   1 +
+ src-tauri/src/library/steam.rs          |  12 +-
+ src-tauri/src/library/steam_hidden.rs   | 153 ++++++++++++++++++++++++
+ src-tauri/src/library/watch.rs          |   6 +-
+ src-tauri/src/store.rs                  |   6 +
+ src/components/SettingsContext.tsx      |   1 +
+ src/components/SettingsShortcutIcon.tsx |   1 +
+ src/locales/library-view.ts             |   4 +
+ src/types.ts                            |   2 +
+ src/views/Settings.tsx                  |   2 +
+ 13 files changed, 202 insertions(+), 8 deletions(-)
+ create mode 100644 src-tauri/src/library/steam_hidden.rs
+
+diff --git a/src-tauri/src/aster_backup.rs b/src-tauri/src/aster_backup.rs
+index abc31ae..cbe8c7e 100644
+--- a/src-tauri/src/aster_backup.rs
++++ b/src-tauri/src/aster_backup.rs
+@@ -45,7 +45,7 @@ const SIMPLE_PREFS: &[&str] = &[
+     "dimUninstalled", "emulationCoverShape", "outputMainInGaming", "setupPad", "homeShortcut", "interfaceSoundsVolume",
+     "ambientKids", "cinemaEngine", "cinemaSeekSeconds", "cinemaShoulderSeekSeconds", "cinemaVideoFullscreen", "compactTabs",
+     "gameThemeInHome", "gameThemeVolume", "launchSoundbiteVolume", "padHaptics", "youtubeDefaultArt",
+-    "keyboardLayout", "readNoticesAloud", "musicAutoStage",
++    "keyboardLayout", "readNoticesAloud", "musicAutoStage", "steamHiddenGames",
+ ];
+ /// Choices with a shape of their own (the person's tabs, the equalizer, the news feeds, what each artwork
+ /// source is filtered by, launch options, chosen trailers): carried as they are, entry by entry, and an entry
+@@ -367,6 +367,7 @@ fn snapshot(state: &AppState, timestamp: u64) -> Result<(Manifest, Media), Strin
+         let mut game = Map::new();
+         if meta.favorite { game.insert("favorite".into(), true.into()); }
+         if meta.hidden { game.insert("hidden".into(), true.into()); }
++        if meta.steam_hidden_shown { game.insert("steamHiddenShown".into(), true.into()); }
+         if meta.tracked_minutes > 0 { game.insert("trackedMinutes".into(), meta.tracked_minutes.into()); }
+         if let Some(at) = meta.last_played { game.insert("lastPlayed".into(), at.into()); }
+         for (key, text) in [("displayName", &meta.display_name), ("sortAs", &meta.sort_as), ("userTag", &meta.user_tag)] {
+@@ -568,6 +569,7 @@ fn restore(state: &AppState, path: &Path) -> Result<BackupInfo, String> {
+         let meta = user.meta.entry(id.clone()).or_default();
+         if game["favorite"] == true { meta.favorite = true; }
+         if game["hidden"] == true { meta.hidden = true; }
++        if game["steamHiddenShown"] == true { meta.steam_hidden_shown = true; }
+         if let Some(minutes) = game["trackedMinutes"].as_u64() { meta.tracked_minutes = meta.tracked_minutes.max(minutes.min(60 * 24 * 366 * 100)); }
+         if let Some(at) = game["lastPlayed"].as_i64().filter(|at| *at > 0) { meta.last_played = Some(meta.last_played.map_or(at, |now| now.max(at))); }
+         let text = |key: &str| game[key].as_str().filter(|text| !text.is_empty() && text.len() <= 300 && plain_text(text)).map(str::to_owned);
+diff --git a/src-tauri/src/launcher.rs b/src-tauri/src/launcher.rs
+index 6386a56..4acc122 100644
+--- a/src-tauri/src/launcher.rs
++++ b/src-tauri/src/launcher.rs
+@@ -3460,10 +3460,11 @@ pub(crate) fn discard_pending_child(app: &AppHandle, id: &str, process: crate::a
+ /// only learns it at the next library read; the copy alone covers launchers hidden by default.
+ fn hidden_ids(app: &AppHandle) -> HashSet<String> {
+     let state = app.state::<AppState>();
+-    let chosen: HashMap<String, bool> = state.user.lock().unwrap_or_else(|e| e.into_inner()).meta.iter()
+-        .map(|(id, meta)| (id.clone(), meta.hidden)).collect();
+     let cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+-    cache.library.iter().filter(|g| chosen.get(&g.id).copied().unwrap_or(g.hidden)).map(|g| g.id.clone()).collect()
++    let user = state.user.lock().unwrap_or_else(|e| e.into_inner());
++    let in_steam = crate::library::steam_hidden::ids(&user, &cache);
++    cache.library.iter().filter(|g| user.meta.get(&g.id).map_or(g.hidden, |meta| meta.hidden) || in_steam.contains(&g.id))
++        .map(|g| g.id.clone()).collect()
+ }
+ 
+ fn followed_despite_hidden(ignored: &HashSet<String>, launched: &HashSet<&str>, id: &str) -> bool {
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 5132378..2a5a0ed 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -349,6 +349,7 @@ fn snapshot_inner(state: &AppState, include_covers: bool) -> Vec<Game> {
+     emulators::remove_stale_emulation_rows(&mut games, &user);
+     external_stores::merge(&mut games, &cache.owned_external, &user.accounts, &user.settings.sources);
+     library::apply_meta(&mut games, &user, &cache.art);
++    library::steam_hidden::apply(&mut games, &user, &cache);
+     if games.iter().any(|game| user.meta.get(&game.id).is_some_and(|meta| meta.display_name.is_some() || meta.sort_as.is_some())) {
+         games.sort_by_cached_key(|game| library::title_sort_key(game.sort_as.as_deref().unwrap_or(&game.name)));
+     }
+@@ -526,6 +527,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
+         }
+     });
+     let mut scan = library::scan_all(&settings, &custom, steam_profile);
++    let steam_hidden = settings.sources.steam.then(|| library::steam_hidden::read(steam_profile)).flatten();
+     store_game_operations::scan_installed(app, &mut scan.games, &settings.sources);
+     // A store that could not be read keeps the games it had: no game vanishes, none comes back as "new".
+     if !scan.unreadable.is_empty() || !scan.partial.is_empty() {
+@@ -653,6 +655,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
+         // A game moving to another folder keeps the entry it had until its move is over.
+         library::moving::hold(&cache.library, &mut scan.games, None);
+         scan.games.sort_by_key(|game| library::sort_key(&game.name));
++        library::steam_hidden::remember(&mut cache, &mut user, steam_hidden);
+         let t = now();
+         for g in scan.games.iter().filter(|g| g.installed) {
+             // A game the scan hides by default stays hidden until the player says otherwise.
+@@ -2057,12 +2060,18 @@ fn ea_achievement_offer(state: &AppState, game: &Game) -> String {
+ 
+ #[tauri::command]
+ fn set_flag(state: State<'_, AppState>, id: String, flag: String, value: bool) -> Result<(), String> {
++    let hidden_in_steam = id.strip_prefix("steam:").and_then(|id| id.parse().ok())
++        .is_some_and(|id: u32| state.cache.lock().unwrap().steam_hidden.contains(&id));
+     let mut user = state.user.lock().unwrap();
+     let original = user.meta.get(&id).cloned();
+     let mut changed = original.clone().unwrap_or_default();
+     match flag.as_str() {
+         "favorite" => changed.favorite = value,
+-        "hidden" => changed.hidden = value,
++        "hidden" => {
++            changed.hidden = value;
++            // Shown again here, it stays shown whatever Steam says.
++            changed.steam_hidden_shown = !value && hidden_in_steam;
++        }
+         other => return Err(format!("unknown flag {other}")),
+     }
+     user.meta.insert(id.clone(), changed);
+diff --git a/src-tauri/src/library/mod.rs b/src-tauri/src/library/mod.rs
+index 4b7961a..b8aeb05 100644
+--- a/src-tauri/src/library/mod.rs
++++ b/src-tauri/src/library/mod.rs
+@@ -12,6 +12,7 @@ pub(crate) use amazon_itch::{cave_state, CaveState};
+ mod ea_battlenet;
+ pub(crate) mod watch;
+ pub(crate) mod moving;
++pub(crate) mod steam_hidden;
+ pub(crate) use epic::{installed_versions as epic_installed_versions, launcher_busy as epic_launcher_busy,
+     launcher_installed_list as epic_installed_list, launcher_record as epic_launcher_record};
+ 
+diff --git a/src-tauri/src/library/steam.rs b/src-tauri/src/library/steam.rs
+index a2591c3..2064a58 100644
+--- a/src-tauri/src/library/steam.rs
++++ b/src-tauri/src/library/steam.rs
+@@ -55,7 +55,17 @@ fn manifest_game(root: &Path, apps: &Path, id: u32, path: &Path, text: &str, usa
+ #[cfg(windows)]
+ pub(crate) fn watched_folders() -> Vec<PathBuf> {
+     let Some(root) = steam_root() else { return Vec::new() };
+-    library_paths(&root, None).into_iter().map(|(path, _)| path.join("steamapps")).collect()
++    let mut folders: Vec<PathBuf> = library_paths(&root, None).into_iter().map(|(path, _)| path.join("steamapps")).collect();
++    // Where Steam writes that a game was hidden. A PC has few accounts; the watcher has few places.
++    folders.extend(fs::read_dir(root.join("userdata")).into_iter().flatten().flatten()
++        .map(|user| user.path().join("config").join("cloudstorage")).filter(|dir| dir.is_dir()).take(8));
++    folders
++}
++
++/// The folder of the player's Steam collections (steam_hidden.rs), chosen as the play time's is.
++pub(super) fn cloud_storage(linked: Option<u64>) -> Option<PathBuf> {
++    let config = local_config_path(&steam_root()?, linked, crate::steam_local_stats::active_user())?;
++    Some(config.parent()?.join("cloudstorage"))
+ }
+ 
+ pub(crate) fn steam_client() -> Option<PathBuf> {
+diff --git a/src-tauri/src/library/steam_hidden.rs b/src-tauri/src/library/steam_hidden.rs
+new file mode 100644
+index 0000000..2690835
+--- /dev/null
++++ b/src-tauri/src/library/steam_hidden.rs
+@@ -0,0 +1,153 @@
++//! The games the player hid in Steam («Manage → Hide this game»), so they stay out of Aster too.
++//!
++//! Steam keeps its collections in `userdata/<account>/config/cloudstorage/cloud-storage-namespace-1.json`:
++//! a list of `[key, entry]` pairs, where `user-collections.hidden` holds the hidden app ids as JSON text.
++//! Changes Steam has not sent to its cloud yet are in `cloud-storage-namespace-1.modified.json`, whose
++//! entries win. Aster only reads them.
++use std::collections::HashSet;
++use std::path::Path;
++
++use serde_json::Value;
++
++use crate::model::Game;
++use crate::store::{Cache, Settings, UserData};
++
++const KEY: &str = "user-collections.hidden";
++const FILES: [&str; 2] = ["cloud-storage-namespace-1.json", "cloud-storage-namespace-1.modified.json"];
++
++/// On until the player turns it off in Settings → Library.
++fn enabled(settings: &Settings) -> bool {
++    settings.aster.as_ref().and_then(|prefs| prefs.get("steamHiddenGames")).and_then(Value::as_bool).unwrap_or(true)
++}
++
++/// The app ids hidden in Steam by the linked player, or by whoever uses Steam here. None when Steam's
++/// files can't be read: the last known list then stays.
++pub(crate) fn read(linked: Option<u64>) -> Option<HashSet<u32>> {
++    read_folder(&super::steam::cloud_storage(linked)?)
++}
++
++fn read_folder(folder: &Path) -> Option<HashSet<u32>> {
++    let mut read_any = false;
++    let mut hidden = HashSet::new();
++    for file in FILES {
++        let text = match std::fs::read_to_string(folder.join(file)) {
++            Ok(text) => text,
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
++            Err(_) => return None,
++        };
++        // Steam may be halfway through writing it.
++        let entries = serde_json::from_str::<Vec<Value>>(&text).ok()?;
++        read_any = true;
++        if let Some(entry) = entries.iter().filter(|pair| pair[0] == KEY).map(|pair| &pair[1]).next_back() {
++            hidden = apps(entry)?;
++        }
++    }
++    read_any.then_some(hidden)
++}
++
++/// Added and not removed again. A deleted collection holds nothing; one that can't be read is None.
++fn apps(entry: &Value) -> Option<HashSet<u32>> {
++    if entry["is_deleted"] == true { return Some(HashSet::new()); }
++    let collection: Value = serde_json::from_str(entry["value"].as_str()?).ok()?;
++    let ids = |field: &str| -> HashSet<u32> {
++        collection[field].as_array().into_iter().flatten()
++            .filter_map(|id| u32::try_from(id.as_u64()?).ok()).collect()
++    };
++    let removed = ids("removed");
++    Some(ids("added").into_iter().filter(|id| !removed.contains(id)).collect())
++}
++
++/// Saves a fresh list. A game shown again in Steam also forgets that the player had shown it in
++/// Aster, so hiding it in Steam later works again. True when the list changed.
++pub(crate) fn remember(cache: &mut Cache, user: &mut UserData, fresh: Option<HashSet<u32>>) -> bool {
++    let Some(fresh) = fresh else { return false };
++    let mut list: Vec<u32> = fresh.iter().copied().collect();
++    list.sort_unstable();
++    if cache.steam_hidden == list { return false; }
++    for id in cache.steam_hidden.iter().filter(|id| !fresh.contains(id)) {
++        if let Some(meta) = user.meta.get_mut(&format!("steam:{id}")) { meta.steam_hidden_shown = false; }
++    }
++    crate::log::info(&format!("steam hidden games: {}", list.len()));
++    cache.steam_hidden = list;
++    true
++}
++
++/// The library ids Steam's choice hides now: not those the player has shown again in Aster.
++pub(crate) fn ids(user: &UserData, cache: &Cache) -> HashSet<String> {
++    if !enabled(&user.settings) { return HashSet::new(); }
++    cache.steam_hidden.iter().map(|id| format!("steam:{id}"))
++        .filter(|id| !user.meta.get(id).is_some_and(|meta| meta.steam_hidden_shown)).collect()
++}
++
++pub(crate) fn apply(games: &mut [Game], user: &UserData, cache: &Cache) {
++    let hidden = ids(user, cache);
++    if hidden.is_empty() { return; }
++    for game in games.iter_mut().filter(|game| hidden.contains(&game.id)) { game.hidden = true; }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::model::Launch;
++
++    struct Temp(std::path::PathBuf);
++    impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
++
++    fn temp(name: &str) -> Temp {
++        let dir = std::env::temp_dir().join(format!("aster-steam-hidden-{name}-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        Temp(dir)
++    }
++
++    fn namespace(collection: &str) -> String {
++        serde_json::json!([
++            ["showcases.1", {"key": "showcases.1", "timestamp": 1, "value": "{}"}],
++            [KEY, {"key": KEY, "timestamp": 2, "value": collection, "version": "7"}],
++        ]).to_string()
++    }
++
++    #[test]
++    fn reads_the_hidden_collection_and_the_changes_not_sent_yet() {
++        let dir = temp("read");
++        assert_eq!(read_folder(&dir.0), None);
++        std::fs::write(dir.0.join(FILES[0]), namespace(r#"{"id":"hidden","added":[10,20,30],"removed":[20]}"#)).unwrap();
++        assert_eq!(read_folder(&dir.0), Some([10, 30].into()));
++        std::fs::write(dir.0.join(FILES[1]), namespace(r#"{"id":"hidden","added":[10,40],"removed":[]}"#)).unwrap();
++        assert_eq!(read_folder(&dir.0), Some([10, 40].into()));
++        // Pending changes to something else leave the hidden games as they are.
++        std::fs::write(dir.0.join(FILES[1]), "[]").unwrap();
++        assert_eq!(read_folder(&dir.0), Some([10, 30].into()));
++        std::fs::write(dir.0.join(FILES[1]), serde_json::json!([[KEY, {"is_deleted": true}]]).to_string()).unwrap();
++        assert_eq!(read_folder(&dir.0), Some(HashSet::new()));
++        // Half written: not an empty list.
++        std::fs::write(dir.0.join(FILES[1]), "[[\"user-coll").unwrap();
++        assert_eq!(read_folder(&dir.0), None);
++    }
++
++    #[test]
++    fn the_choice_made_in_aster_wins_until_steam_shows_the_game_again() {
++        let mut games = vec![
++            Game::new("steam", "10", "Hidden", Launch::Uri { uri: String::new() }),
++            Game::new("steam", "20", "Shown", Launch::Uri { uri: String::new() }),
++        ];
++        let hidden = |games: &mut Vec<Game>, user: &UserData, cache: &Cache| {
++            games.iter_mut().for_each(|game| game.hidden = false);
++            apply(games, user, cache);
++            games.iter().map(|game| game.hidden).collect::<Vec<_>>()
++        };
++        let (mut cache, mut user) = (Cache::default(), UserData::default());
++        assert!(remember(&mut cache, &mut user, Some([10].into())));
++        assert!(!remember(&mut cache, &mut user, Some([10].into())));
++        assert_eq!(hidden(&mut games, &user, &cache), [true, false]);
++        // Unreadable files change nothing.
++        assert!(!remember(&mut cache, &mut user, None));
++        assert_eq!(hidden(&mut games, &user, &cache), [true, false]);
++        user.meta.entry("steam:10".into()).or_default().steam_hidden_shown = true;
++        assert_eq!(hidden(&mut games, &user, &cache), [false, false]);
++        remember(&mut cache, &mut user, Some(HashSet::new()));
++        remember(&mut cache, &mut user, Some([10].into()));
++        assert_eq!(hidden(&mut games, &user, &cache), [true, false]);
++        user.settings.aster = Some(serde_json::json!({"steamHiddenGames": false}));
++        assert_eq!(hidden(&mut games, &user, &cache), [false, false]);
++    }
++}
+diff --git a/src-tauri/src/library/watch.rs b/src-tauri/src/library/watch.rs
+index 74c4676..f12e8da 100644
+--- a/src-tauri/src/library/watch.rs
++++ b/src-tauri/src/library/watch.rs
+@@ -389,6 +389,7 @@ mod native {
+         only.amazon &= stores.contains(&"amazon");
+         crate::store_game_operations::scan_installed(app, &mut scan.games, &only);
+         crate::allow_assets(app, &scan.asset_dirs);
++        let steam_hidden = stores.contains(&"steam").then(|| super::super::steam_hidden::read(steam_profile)).flatten();
+         let changed = {
+             let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+             let mut user = state.user.lock().unwrap_or_else(|e| e.into_inner());
+@@ -402,10 +403,11 @@ mod native {
+             super::super::moving::hold(&cache.library, &mut scan.games, Some(stores.as_slice()));
+             // A store that could not be read, wholly or in part, keeps the games it had.
+             super::super::keep_last_known(&cache.library, &mut scan.games, &scan.unreadable, &scan.partial);
+-            let changed = merge_stores(&mut cache.library, &stores, scan.games);
++            let hidden_changed = super::super::steam_hidden::remember(&mut cache, &mut user, steam_hidden);
++            let changed = merge_stores(&mut cache.library, &stores, scan.games) || hidden_changed;
+             if changed {
+                 let t = crate::model::now();
+-                let mut user_changed = false;
++                let mut user_changed = hidden_changed;
+                 for game in cache.library.iter().filter(|g| g.installed && stores.contains(&g.source.as_str())) {
+                     let meta = user.meta.entry(game.id.clone()).or_insert_with(|| {
+                         user_changed = true;
+diff --git a/src-tauri/src/store.rs b/src-tauri/src/store.rs
+index 632b437..331dc28 100644
+--- a/src-tauri/src/store.rs
++++ b/src-tauri/src/store.rs
+@@ -69,6 +69,9 @@ impl Default for Settings {
+ pub struct GameMeta {
+     pub favorite: bool,
+     pub hidden: bool,
++    /// Hidden in Steam, but shown again by the player in Aster (library/steam_hidden.rs).
++    #[serde(skip_serializing_if = "std::ops::Not::not")]
++    pub steam_hidden_shown: bool,
+     /// Minutes Aster measured itself, summed across sessions.
+     pub tracked_minutes: u64,
+     pub last_played: Option<i64>,
+@@ -342,6 +345,9 @@ pub struct Cache {
+     pub details: HashMap<u32, serde_json::Value>,
+     /// Last good answer from each store account, used when it can't be reached.
+     pub owned_steam: Vec<crate::accounts::OwnedSteam>,
++    /// App ids hidden in Steam, as last read (library/steam_hidden.rs).
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    pub steam_hidden: Vec<u32>,
+     pub steam_revision: u32,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub(crate) steam_catalog_tag: Option<[u8; 16]>,
+diff --git a/src/components/SettingsContext.tsx b/src/components/SettingsContext.tsx
+index 87d9596..d9c07f8 100644
+--- a/src/components/SettingsContext.tsx
++++ b/src/components/SettingsContext.tsx
+@@ -23,6 +23,7 @@ const help: Record<string, readonly [string, string]> = {
+   add: ["addGame", "Choose a program or shortcut and add it to your library."],
+   "linked-folders": ["collection", "Add or remove games automatically when files in a linked folder change."],
+   "hidden-games": ["hidden", "Review hidden games and bring them back to your library."],
++  "steam-hidden-games": ["hidden", "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games."],
+   "installed-games": ["collection", "See how much space your installed games take on each drive and uninstall the ones you no longer need."],
+   "artwork-sources": ["photo", "Customize your games with community covers, backgrounds, logos and icons."],
+   "refresh-vertical-covers": ["portraitSearch", "Find portrait artwork for games that lack a vertical cover."],
+diff --git a/src/components/SettingsShortcutIcon.tsx b/src/components/SettingsShortcutIcon.tsx
+index 34271cb..35bec61 100644
+--- a/src/components/SettingsShortcutIcon.tsx
++++ b/src/components/SettingsShortcutIcon.tsx
+@@ -37,6 +37,7 @@ const settingsIcons: Record<string, string> = {
+   "rescan": "library",
+   "add": "square-plus",
+   "hidden-games": "eye-off",
++  "steam-hidden-games": "eye-off",
+   // Andrea, 9 Dec (126): manage installed games, laid out like Steam's storage page.
+   "installed-games": "server",
+   "installed-drive": "server-2",
+diff --git a/src/locales/library-view.ts b/src/locales/library-view.ts
+index 5099e55..6781fcc 100644
+--- a/src/locales/library-view.ts
++++ b/src/locales/library-view.ts
+@@ -3,6 +3,10 @@ import type { Catalog } from "../i18n";
+ /** The Library's sort and filter panel, and the hints and empty state that go with it. */
+ const entries = [
+   ["Playing now", "In gioco", "En jeu", "Im Spiel", "Jugando ahora", "Сейчас играют"],
++  ["Hide games hidden in Steam", "Nascondi i giochi nascosti in Steam", "Masquer les jeux masqués dans Steam", "In Steam ausgeblendete Spiele ausblenden", "Ocultar los juegos ocultos en Steam", "Скрывать игры, скрытые в Steam"],
++  ["Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.", "I giochi che nascondi in Steam spariscono anche da Aster. Puoi sempre mostrarne uno da Giochi nascosti.",
++    "Les jeux que vous masquez dans Steam disparaissent aussi d’Aster. Vous pouvez toujours en réafficher un depuis Jeux masqués.", "Spiele, die du in Steam ausblendest, verschwinden auch aus Aster. Unter „Ausgeblendete Spiele“ kannst du sie wieder einblenden.",
++    "Los juegos que ocultas en Steam también desaparecen de Aster. Puedes volver a mostrarlos desde Juegos ocultos.", "Игры, скрытые в Steam, исчезают и из Aster. Любую из них можно вернуть в разделе «Скрытые игры»."],
+   ["Steam Families", "Famiglie di Steam", "Familles Steam", "Steam-Familien", "Familias de Steam", "Семейные группы Steam"],
+   ["{name} is playing", "{name} sta giocando", "{name} joue", "{name} spielt", "{name} está jugando", "{name} играет"],
+   ["Installed (collection)", "Installati", "Installés", "Installiert", "Instalados", "Установленные"],
+diff --git a/src/types.ts b/src/types.ts
+index 12bb0ac..bc000ed 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -346,6 +346,8 @@ export interface AsterSettings {
+   gameCompositorOff?: Record<string, boolean>;
+   /** Apps that receive the controller as it is, without Aster's pointer and keyboard. */
+   appPadControlOff?: Record<string, boolean>;
++  /** Games hidden in Steam stay hidden in Aster. On unless set to false. */
++  steamHiddenGames?: boolean;
+   gameLaunchOptions?: Record<string, string>;
+   /** For a Steam game with more than one way to start: the ways Steam offered last, and the one always used. */
+   steamLaunchWays?: Record<string, { options: string[]; always?: string }>;
+diff --git a/src/views/Settings.tsx b/src/views/Settings.tsx
+index ea32b32..5842756 100644
+--- a/src/views/Settings.tsx
++++ b/src/views/Settings.tsx
+@@ -719,6 +719,8 @@ export function Settings({ active }: { active: boolean }) {
+       { kind: "group", label: t("Library management") },
+       { kind: "button", id: "rescan", label: t("Refresh library"), run: refreshInstalledLibrary },
+       { kind: "button", id: "hidden-games", label: t("Hidden games"), value: String(hidden.length), run: () => setFlow("hiddenGames") },
++      { kind: "toggle", id: "steam-hidden-games", label: t("Hide games hidden in Steam"), value: prefs?.steamHiddenGames !== false,
++        set: (steamHiddenGames) => changePreference(patchAster({ steamHiddenGames }).then(() => rescan(true))) },
+       { kind: "button", id: "installed-games", label: t("Manage installed games"), value: String(installedCount), run: () => setFlow("installedGames") },
+       { kind: "group", label: t("Local games") },
+       { kind: "button", id: "add", label: t("Add a game manually"), run: () => setFlow("add") },
+-- 
+2.43.0
+

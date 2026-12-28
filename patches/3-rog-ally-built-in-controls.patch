@@ -1,0 +1,150 @@
+From 5a5144be2e2cd50526125260a64b872e0e72188d Mon Sep 17 00:00:00 2001
+From: ykyritsis <ykyritsis@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:22:32 +1100
+Subject: [PATCH] Show the ROG Ally's own controls as built in
+
+Windows reports them as a wireless pad with an almost empty battery. They are now Built-in, with no battery of their own.
+---
+ src-tauri/src/devices.rs        |  9 ++++++---
+ src-tauri/src/pad_battery.rs    | 20 ++++++++++++++++++++
+ src/api.ts                      |  2 +-
+ src/components/DevicesPanel.tsx |  6 ++++--
+ src/locales/devices.ts          |  1 +
+ 5 files changed, 32 insertions(+), 6 deletions(-)
+
+diff --git a/src-tauri/src/devices.rs b/src-tauri/src/devices.rs
+index 8d44a41..64de10f 100644
+--- a/src-tauri/src/devices.rs
++++ b/src-tauri/src/devices.rs
+@@ -407,7 +407,9 @@ mod native {
+             let device = interface.filter(|_| xinput && node.is_none()).and_then(|h| h.container).and_then(container_name);
+             let name = [node.map(|b| b.name.clone()), device, (!xinput).then(|| name.clone()), interface.map(|h| h.name.clone()), Some(name)]
+                 .into_iter().flatten().find(|n| !n.trim().is_empty()).unwrap_or_default();
+-            let connection = if interface.is_some_and(|h| h.bluetooth) { "bluetooth" } else if wireless || says_wireless(&name) { "wireless" } else { "wired" };
++            let built_in = crate::pad_battery::built_in(vendor_id, product_id);
++            let name = if built_in { "ROG Ally".to_owned() } else { name };
++            let connection = if built_in { "builtIn" } else if interface.is_some_and(|h| h.bluetooth) { "bluetooth" } else if wireless || says_wireless(&name) { "wireless" } else { "wired" };
+             found.push(Controller {
+                 id: raw.NonRoamableId().map(|id| id.to_string()).unwrap_or_else(|_| format!("{vendor:04x}:{product:04x}:{}", found.len())),
+                 name,
+@@ -424,13 +426,14 @@ mod native {
+                 continue;
+             }
+             let node = node_of(interface);
++            let built_in = crate::pad_battery::built_in(interface.vendor, interface.product);
+             found.push(Controller {
+                 id: interface.id.clone(),
+-                name: node.map(|b| b.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| interface.name.clone()),
++                name: if built_in { "ROG Ally".to_owned() } else { node.map(|b| b.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| interface.name.clone()) },
+                 vendor_id: interface.vendor,
+                 product_id: interface.product,
+                 kind: controller_kind(&interface.name, false, false, false, false),
+-                connection: if interface.bluetooth { "bluetooth" } else if says_wireless(&interface.name) { "wireless" } else { "wired" },
++                connection: if built_in { "builtIn" } else if interface.bluetooth { "bluetooth" } else if says_wireless(&interface.name) { "wireless" } else { "wired" },
+                 bluetooth_id: node.map(token),
+             });
+         }
+diff --git a/src-tauri/src/pad_battery.rs b/src-tauri/src/pad_battery.rs
+index 08c78e4..ab1e6b1 100644
+--- a/src-tauri/src/pad_battery.rs
++++ b/src-tauri/src/pad_battery.rs
+@@ -44,6 +44,10 @@ pub(crate) enum BatteryLevel {
+     Full,
+ }
+ 
++/// The controls built into a ROG Ally (0B05:1ABE; 1B4C on the Ally X and the ROG Xbox Allys). XInput calls them
++/// a wireless pad with an empty battery: they have none of their own, only the handheld's.
++pub(crate) fn built_in(vendor: u16, product: u16) -> bool { vendor == 0x0b05 && matches!(product, 0x1abe | 0x1b4c) }
++
+ #[cfg(windows)]
+ pub(crate) use probe::{live_power, sdl_power, xinput_slot, BatteryReader, Target};
+ 
+@@ -296,6 +300,7 @@ mod probe {
+     // Keep the raw state: ON_BATTERY without a level is not the same as UNKNOWN.
+     pub(crate) fn live_power(hardware: Option<Hardware>, dualsense: bool, previous: PadBattery,
+         sample: Option<(i32, i32)>, refresh: Option<PadBattery>) -> PadBattery {
++        if hardware.is_some_and(|(vendor, product)| super::built_in(vendor, product)) { return PadBattery::NoBattery; }
+         let current = refresh.unwrap_or(previous);
+         if hardware == Some(VHF_XBOX_ONE_S) { return current; } // requires a device-container check
+         let Some((state, level)) = sample else { return current };
+@@ -373,6 +378,10 @@ mod probe {
+             if paused(app) {
+                 return None;
+             }
++            if target.hardware.is_some_and(|(vendor, product)| super::built_in(vendor, product)) {
++                samples.push((target.id, PadBattery::NoBattery));
++                continue;
++            }
+             if let Some(power) = devices.synthetic_battery(target.hardware) {
+                 samples.push((target.id, power));
+                 continue;
+@@ -1038,6 +1047,17 @@ mod probe {
+         }
+ 
+         #[test]
++    fn a_rog_allys_own_controls_have_no_battery() {
++        for hardware in [(0x0b05, 0x1b4c), (0x0b05, 0x1abe)] {
++            assert_eq!(live_power(Some(hardware), false, PadBattery::Unknown, Some((1, 0)), None), PadBattery::NoBattery);
++            let empty = PadBattery::Level { level: BatteryLevel::Empty, source: XInput::XInput };
++            assert_eq!(live_power(Some(hardware), false, PadBattery::NoBattery, None, Some(empty)), PadBattery::NoBattery);
++        }
++        // A pad ASUS sells on its own keeps its battery.
++        assert!(!crate::pad_battery::built_in(0x0b05, 0x1a38));
++    }
++
++    #[test]
+         fn elapsed_interval_requires_sixty_seconds() {
+             let now = Instant::now();
+             let reader = BatteryReader {
+diff --git a/src/api.ts b/src/api.ts
+index ba7450d..d16e1d4 100644
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -220,7 +220,7 @@ export interface ConnectedController {
+   vendorId: number;
+   productId: number;
+   kind: "gamepad" | "wheel" | "flightStick" | "arcadeStick" | "guitar" | "other";
+-  connection: "bluetooth" | "wireless" | "wired";
++  connection: "bluetooth" | "wireless" | "wired" | "builtIn";
+   /** The paired Bluetooth device behind it: what unpairing needs. */
+   bluetoothId: string | null;
+ }
+diff --git a/src/components/DevicesPanel.tsx b/src/components/DevicesPanel.tsx
+index e5fc5b3..f9f07e1 100644
+--- a/src/components/DevicesPanel.tsx
++++ b/src/components/DevicesPanel.tsx
+@@ -63,7 +63,8 @@ export function BluetoothMark() {
+ }
+ 
+ export function connectionLabel(controller: ConnectedController) {
+-  return controller.connection === "bluetooth" ? t("Bluetooth")
++  return controller.connection === "builtIn" ? t("Built-in")
++    : controller.connection === "bluetooth" ? t("Bluetooth")
+     : controller.connection === "wireless" ? t("Wireless receiver")
+     : t("Cable");
+ }
+@@ -72,7 +73,8 @@ export function connectionLabel(controller: ConnectedController) {
+  *  (9 Dec: every row said «if it is paired over Bluetooth», cable and 2.4 GHz pads too). */
+ export function controllerHelp(controller: ConnectedController) {
+   const name = controller.name || t("Controller");
+-  return controller.bluetoothId ? t("{name} is paired over Bluetooth. Select it to unpair it.", { name })
++  return controller.connection === "builtIn" ? t("These controls are part of this device.")
++    : controller.bluetoothId ? t("{name} is paired over Bluetooth. Select it to unpair it.", { name })
+     : controller.connection === "wired" ? t("{name} is connected by cable: unplug it to disconnect it.", { name })
+     : controller.connection === "bluetooth" ? t("Windows does not list {name} among its paired devices, so Aster cannot unpair it.", { name })
+     : t("{name} uses its own receiver: switch it off or remove the receiver to disconnect it.", { name });
+diff --git a/src/locales/devices.ts b/src/locales/devices.ts
+index e884089..9bae2df 100644
+--- a/src/locales/devices.ts
++++ b/src/locales/devices.ts
+@@ -8,6 +8,7 @@ const entries = [
+   ["Connect new controller", "Connetti un controller", "Connecter une nouvelle manette", "Neuen Controller verbinden", "Conectar un mando nuevo", "Подключить новый контроллер"],
+   ["Bluetooth", "Bluetooth", "Bluetooth", "Bluetooth", "Bluetooth", "Bluetooth"],
+   ["Wireless receiver", "Ricevitore wireless", "Récepteur sans fil", "Funkempfänger", "Receptor inalámbrico", "Беспроводной приёмник"],
++  ["These controls are part of this device.", "Questi comandi fanno parte del dispositivo.", "Ces commandes font partie de l’appareil.", "Diese Bedienelemente gehören zum Gerät.", "Estos controles forman parte del dispositivo.", "Эти элементы управления — часть устройства."],
+   ["Cable", "Cavo", "Câble", "Kabel", "Cable", "Кабель"],
+   ["{name} is paired over Bluetooth. Select it to unpair it.", "{name} è associato via Bluetooth. Selezionalo per disassociarlo.", "{name} est associée en Bluetooth. Sélectionnez-la pour la dissocier.", "{name} ist über Bluetooth gekoppelt. Wähle ihn aus, um die Kopplung aufzuheben.", "{name} está vinculado por Bluetooth. Selecciónalo para desvincularlo.", "{name} сопряжён по Bluetooth. Выберите его, чтобы разорвать сопряжение."],
+   ["{name} is connected by cable: unplug it to disconnect it.", "{name} è collegato via cavo: per scollegarlo, stacca il cavo.", "{name} est branchée par câble : débranchez-la pour la déconnecter.", "{name} ist per Kabel verbunden: Zieh das Kabel ab, um ihn zu trennen.", "{name} está conectado por cable: desenchúfalo para desconectarlo.", "{name} подключён кабелем: чтобы отключить, выньте кабель."],
+-- 
+2.43.0
+

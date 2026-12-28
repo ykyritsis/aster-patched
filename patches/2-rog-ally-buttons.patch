@@ -1,0 +1,394 @@
+From 33951b75e48c808a16ecfbf1869b779d74b51f4c Mon Sep 17 00:00:00 2001
+From: ykyritsis <ykyritsis@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:22:20 +1100
+Subject: [PATCH] Make the ROG Ally's side buttons work in Gaming Mode
+
+Command Center and Armoury Crate / Library need Explorer, which Gaming Mode closes. The first press brings up the temporary Explorer already used for Store games, keeps it until Gaming Mode ends and answers that press.
+---
+ CREDITS.md                   |   1 +
+ src-tauri/src/ally_button.rs | 166 +++++++++++++++++++++++++++++++++++
+ src-tauri/src/apps.rs        |  38 +++++++-
+ src-tauri/src/gaming_mode.rs |  20 +++++
+ src-tauri/src/launcher.rs    |  38 ++++++++
+ src-tauri/src/lib.rs         |   4 +
+ 6 files changed, 266 insertions(+), 1 deletion(-)
+ create mode 100644 src-tauri/src/ally_button.rs
+
+diff --git a/CREDITS.md b/CREDITS.md
+index b7dd673..7fecbbf 100644
+--- a/CREDITS.md
++++ b/CREDITS.md
+@@ -119,6 +119,7 @@ Not distributed with Aster. Each keeps its own license.
+ - DualSense support of PC games from [PCGamingWiki](https://www.pcgamingwiki.com/) (CC BY-NC-SA 3.0) and Steam, read when needed and never redistributed.
+ - Artist portraits and backgrounds from [Deezer](https://www.deezer.com/), [TheAudioDB](https://www.theaudiodb.com/), [Wikimedia Commons](https://commons.wikimedia.org/) and [Wikipedia](https://www.wikipedia.org/), found through [MusicBrainz](https://musicbrainz.org/) and [Wikidata](https://www.wikidata.org/); biographies link to Wikipedia or Wikidata.
+ - The [RPCS3](https://github.com/RPCS3/rpcs3) and [RetroAchievements](https://github.com/RetroAchievements/RAWeb) marks identify their integrations and keep their own licenses.
++- [Scarlett](https://github.com/Eltarras/scarlett) by Hussein Eltarras (MIT) — how the ROG Ally's extra buttons are reported (ally_button.rs).
+ 
+ ## Trademarks
+ 
+diff --git a/src-tauri/src/ally_button.rs b/src-tauri/src/ally_button.rs
+new file mode 100644
+index 0000000..61fbe00
+--- /dev/null
++++ b/src-tauri/src/ally_button.rs
+@@ -0,0 +1,166 @@
++//! The two ASUS buttons of the ROG Ally handhelds in Gaming Mode: Command Center (left, above View) and
++//! Armoury Crate, called Library on the ROG Xbox Allys (right, above Menu).
++//!
++//! They are no keyboard keys. The controller reports a click on a HID collection of ASUS' own, and ASUS'
++//! software answers: Command Center is a Game Bar widget, Armoury Crate SE a UWP app. Windows needs Explorer
++//! for both, and Gaming Mode closes it: the press then does nothing. So the first press brings up the
++//! temporary Explorer Aster already uses for Store games, keeps it until Gaming Mode ends, and Aster answers
++//! that press itself. From then on the buttons are left to ASUS' software, with what the player set there,
++//! as they are whenever Explorer is open.
++//!
++//! The reports (usage page 0xFF31, `5A <code>`, a click followed by a zero) are documented by Scarlett
++//! (Hussein Eltarras, MIT, AllyButtonGestures.cs), G-Helper and Handheld Companion.
++
++#[cfg_attr(not(windows), allow(dead_code))]
++const REPORT: u8 = 0x5A;
++
++#[cfg_attr(not(windows), allow(dead_code))]
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Button { CommandCenter, ArmouryCrate }
++
++/// The button clicked in one of the `size`-byte reports in `data`.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn pressed(data: &[u8], size: usize) -> Option<Button> {
++    if size < 2 { return None; }
++    data.chunks_exact(size).filter(|report| report[0] == REPORT).find_map(|report| match report[1] {
++        166 => Some(Button::CommandCenter),
++        // Armoury Crate on the first Allys (and a held Command Center on the Xbox Ally X20, which ASUS also
++        // calls «Armoury Crate SE»), Library on the ROG Xbox Allys, and the X20's own code for it.
++        56 | 147 | 160 => Some(Button::ArmouryCrate),
++        _ => None,
++    })
++}
++
++/// A ROG Ally of any model: ASUS boards named RC71L, RC72LA, RC73XA…
++#[cfg_attr(not(windows), allow(dead_code))]
++fn is_ally(makers: [&str; 2], names: [&str; 2]) -> bool {
++    makers.iter().any(|maker| maker.to_ascii_uppercase().contains("ASUS"))
++        && names.iter().any(|name| name.to_ascii_uppercase().contains("RC7"))
++}
++
++#[cfg(windows)]
++pub fn start(app: tauri::AppHandle) {
++    if !live::on_ally() { return; }
++    let _ = std::thread::Builder::new().name("aster-ally-button".into()).spawn(move || live::listen(app));
++}
++
++#[cfg(windows)]
++mod live {
++    use std::ptr::{null, null_mut};
++    use std::sync::Mutex;
++    use std::time::{Duration, Instant};
++
++    use super::Button;
++
++    use windows_sys::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, RAWINPUTDEVICE, RAWINPUTHEADER,
++        RIDEV_INPUTSINK, RIDEV_PAGEONLY, RID_INPUT, RIM_TYPEHID};
++    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DispatchMessageW, GetForegroundWindow, GetMessageW,
++        GetWindowThreadProcessId, HWND_MESSAGE, MSG, WM_INPUT};
++
++    pub(super) fn on_ally() -> bool {
++        use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
++        let Ok(bios) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"HARDWARE\DESCRIPTION\System\BIOS") else { return false };
++        let read = |name: &str| bios.get_value::<String, _>(name).unwrap_or_default();
++        super::is_ally([&read("SystemManufacturer"), &read("BaseBoardManufacturer")],
++            [&read("SystemProductName"), &read("BaseBoardProduct")])
++    }
++
++    pub(super) fn listen(app: tauri::AppHandle) {
++        unsafe {
++            let class = windows_sys::w!("STATIC");
++            let window = CreateWindowExW(0, class, null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), null());
++            // The whole page: the models don't all put the buttons under the same usage, and the
++            // controller comes and goes with its mode. An input sink only: ASUS' software still gets everything.
++            let device = RAWINPUTDEVICE { usUsagePage: 0xFF31, usUsage: 0, dwFlags: RIDEV_INPUTSINK | RIDEV_PAGEONLY, hwndTarget: window };
++            if window.is_null() || RegisterRawInputDevices(&device, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
++                crate::log::warn(&format!("ROG Ally button: not available ({})", std::io::Error::last_os_error()));
++                return;
++            }
++            crate::log::info("ROG Ally button: listening");
++            let mut last: Option<Instant> = None;
++            let mut message: MSG = std::mem::zeroed();
++            while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
++                let button = if message.message == WM_INPUT { clicked(message.lParam) } else { None };
++                if let Some(button) = button.filter(|_| last.is_none_or(|at| at.elapsed() > Duration::from_millis(500))) {
++                    last = Some(Instant::now());
++                    if crate::gaming_mode::active() && crate::shell_mode::is_shell() && !crate::shell_mode::desktop_open() {
++                        crate::log::info(&format!("ROG Ally button: {button:?}, Explorer is away"));
++                        // Explorer takes a moment: never on the thread that hears the buttons.
++                        let app = app.clone();
++                        std::thread::spawn(move || answer(&app, button));
++                    } else {
++                        crate::log::info(&format!("ROG Ally button: {button:?}, left to ASUS' software"));
++                    }
++                }
++                DispatchMessageW(&message);
++            }
++        }
++    }
++
++    /// The press ASUS' software could not answer. One at a time: presses while Explorer opens are the same wish.
++    fn answer(app: &tauri::AppHandle, button: Button) {
++        static ANSWERING: Mutex<()> = Mutex::new(());
++        let Ok(_answering) = ANSWERING.try_lock() else { return };
++        let done = crate::gaming_mode::hold_button_desktop().and_then(|()| match button {
++            Button::ArmouryCrate => crate::launcher::open_armoury_crate(app),
++            Button::CommandCenter => {
++                // Explorer answers Win+G a moment after its shell window is there.
++                std::thread::sleep(Duration::from_millis(1000));
++                let front = unsafe { GetForegroundWindow() };
++                // ASUS' software may have caught up meanwhile, and a second Win+G would close Game Bar.
++                let mut pid = 0;
++                unsafe { GetWindowThreadProcessId(front, &mut pid); }
++                if crate::launcher::exe_of(pid).is_some_and(|exe|
++                    crate::launcher::file_name(&exe).to_ascii_lowercase().contains("gamebar")) { return Ok(()); }
++                crate::app_controller::open_game_bar(front).then_some(()).ok_or_else(|| "Win+G was not sent".into())
++            }
++        });
++        match done {
++            Ok(()) => crate::log::info(&format!("ROG Ally button: {button:?} answered by Aster")),
++            Err(error) => crate::log::warn(&format!("ROG Ally button: {button:?}: {error}")),
++        }
++    }
++
++    unsafe fn clicked(input: isize) -> Option<Button> {
++        const HEADER: usize = std::mem::size_of::<RAWINPUTHEADER>();
++        // Aligned for the header; ASUS' reports are 64 bytes at most.
++        let mut buffer = [0u64; 64];
++        let mut size = std::mem::size_of_val(&buffer) as u32;
++        let read = GetRawInputData(input as _, RID_INPUT, buffer.as_mut_ptr().cast(), &mut size, HEADER as u32);
++        if read == u32::MAX || (read as usize) < HEADER + 8 { return None; }
++        if (*buffer.as_ptr().cast::<RAWINPUTHEADER>()).dwType != RIM_TYPEHID { return None; }
++        // RAWHID: the size of one report, how many there are, then the reports.
++        let bytes = std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), read as usize);
++        let number = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
++        let (each, count) = (number(HEADER), number(HEADER + 4));
++        each.checked_mul(count).and_then(|length| bytes.get(HEADER + 8..(HEADER + 8).checked_add(length)?))
++            .and_then(|reports| super::pressed(reports, each))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_two_buttons_are_told_apart_on_every_model() {
++        assert_eq!(pressed(&[0x5A, 166, 0, 0], 4), Some(Button::CommandCenter));
++        for code in [56, 147, 160] { assert_eq!(pressed(&[0x5A, code, 0, 0], 4), Some(Button::ArmouryCrate)); }
++        // A click and its zero can come in one message, in either half.
++        assert_eq!(pressed(&[0x5A, 0, 0x5A, 147], 2), Some(Button::ArmouryCrate));
++        // The zero, the back paddles, holds.
++        for other in [0, 164, 165, 167, 168] { assert_eq!(pressed(&[0x5A, other, 0, 0], 4), None); }
++        assert_eq!(pressed(&[0x5D, 166], 2), None);
++        assert_eq!(pressed(&[0, 0x5A, 166, 0], 4), None);
++        assert_eq!(pressed(&[0x5A], 1), None);
++        assert_eq!(pressed(&[], 0), None);
++    }
++
++    #[test]
++    fn only_an_ally_is_listened_to() {
++        assert!(is_ally(["ASUSTeK COMPUTER INC.", ""], ["ROG Ally RC71L_RC71L", "RC71L"]));
++        assert!(is_ally(["", "ASUSTeK COMPUTER INC."], ["ROG Xbox Ally X", "RC73XA"]));
++        assert!(!is_ally(["ASUSTeK COMPUTER INC.", ""], ["ROG Zephyrus G14", "GA402RJ"]));
++        assert!(!is_ally(["LENOVO", "LENOVO"], ["83E1", "RC7"]));
++    }
++}
+diff --git a/src-tauri/src/apps.rs b/src-tauri/src/apps.rs
+index 2c5daf3..f9d99eb 100644
+--- a/src-tauri/src/apps.rs
++++ b/src-tauri/src/apps.rs
+@@ -85,12 +85,33 @@ pub fn youtube_default_art(user: &mut crate::store::UserData) -> bool {
+     true
+ }
+ 
++/// ASUS' settings app on the ROG Ally handhelds, by its Start menu id.
++pub fn armoury_crate() -> AppEntry {
++    AppEntry { name: "Armoury Crate SE".into(), kind: "store".into(),
++        target: "B9ECED6F.ArmouryCrateSE_qmba6cd70vzyy!App".into(), ..Default::default() }
++}
++
++/// Armoury Crate SE reads the handheld's controls itself: Aster's pointer and keys on top of them would
++/// make every press count twice. Set once, so what the player chooses in the app's properties stays.
++pub fn armoury_crate_pad(user: &mut crate::store::UserData) -> bool {
++    let id = armoury_crate().id();
++    if !user.apps.iter().any(|entry| entry.id() == id) { return false; }
++    let aster = user.settings.aster.get_or_insert_with(|| serde_json::json!({}));
++    let Some(prefs) = aster.as_object_mut() else { return false };
++    // Turning the choice back removes the app from the list below: the mark says it was made.
++    if prefs.contains_key("armouryCratePad") { return false; }
++    let Some(apps) = prefs.entry("appPadControlOff").or_insert_with(|| serde_json::json!({})).as_object_mut() else { return false };
++    apps.insert(format!("app:{id}"), true.into());
++    prefs.insert("armouryCratePad".into(), true.into());
++    true
++}
++
+ /// Apps that join the Apps tab by themselves once installed: the Store and Edge, as a start
+ /// anyone can take off, and media, streaming and chat apps.
+ const KNOWN: &[&str] = &[
+     "microsoft store", "microsoft edge", "spotify", "discord", "netflix", "disney+", "prime video", "plex", "plex htpc", "kodi", "vlc media player", "moonlight",
+     "steam link", "parsec", "youtube", "youtube music", "twitch", "crunchyroll", "apple tv", "apple music", "whatsapp",
+-    "telegram desktop",
++    "telegram desktop", "armoury crate",
+ ];
+ 
+ pub fn is_known(name: &str) -> bool {
+@@ -640,6 +661,21 @@ mod tests {
+         assert!(classify(&start("Control Panel", "Microsoft.Windows.ControlPanel", None, None, None)).is_none());
+     }
+ 
++    #[test]
++    fn armoury_crate_joins_with_its_own_controls_until_the_player_says_otherwise() {
++        assert!(is_known("Armoury Crate SE"));
++        let mut user = crate::store::UserData::default();
++        assert!(!armoury_crate_pad(&mut user));
++        user.apps.push(armoury_crate());
++        let id = format!("app:{}", armoury_crate().id());
++        let off = |user: &crate::store::UserData| user.settings.aster.as_ref().unwrap()["appPadControlOff"][&id].clone();
++        assert!(armoury_crate_pad(&mut user));
++        assert_eq!(off(&user), true);
++        user.settings.aster.as_mut().unwrap()["appPadControlOff"] = serde_json::json!({});
++        assert!(!armoury_crate_pad(&mut user));
++        assert!(off(&user).is_null());
++    }
++
+     #[test]
+     fn knows_media_and_chat_apps() {
+         assert!(is_known("Microsoft Store"));
+diff --git a/src-tauri/src/gaming_mode.rs b/src-tauri/src/gaming_mode.rs
+index 3c46eff..57b5912 100644
+--- a/src-tauri/src/gaming_mode.rs
++++ b/src-tauri/src/gaming_mode.rs
+@@ -85,6 +85,24 @@ impl Drop for PackageLease {
+     }
+ }
+ 
++/// Held from the first press of an Ally button until Gaming Mode ends (hold_button_desktop).
++#[cfg(windows)]
++static BUTTON_DESKTOP: Mutex<Option<PackageLease>> = Mutex::new(None);
++
++/// Brings up the temporary Explorer and keeps it for the rest of Gaming Mode: ASUS' software needs it to
++/// act on the ROG Ally's buttons, so from the next press they do what the player set in Armoury Crate.
++#[cfg(windows)]
++pub(crate) fn hold_button_desktop() -> Result<(), String> {
++    if !active() { return Err("not in Gaming Mode".into()); }
++    let lease = PackageLease::begin();
++    open_package_desktop(Some(crate::launcher::PackageRequest::Button))?;
++    if !active() || !crate::shell_mode::game_desktop(true) { return Err("Explorer is not ready".into()); }
++    // Never two at once: the one held before, if any, is let go after this one is in place.
++    let before = BUTTON_DESKTOP.lock().unwrap_or_else(|e| e.into_inner()).replace(lease);
++    drop(before);
++    Ok(())
++}
++
+ fn try_mode_change(lock: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+     match lock.try_lock() {
+         Ok(guard) => Some(guard),
+@@ -424,6 +442,8 @@ fn apply(app: &AppHandle, enabled: bool) {
+         session::uncover_taskbars();
+         crate::shell_mode::forget_game_desktop();
+         PACKAGE_USERS.lock().unwrap_or_else(|e| e.into_inner()).processes.clear();
++        let held = BUTTON_DESKTOP.lock().unwrap_or_else(|e| e.into_inner()).take();
++        drop(held);
+     }
+     crate::log::info(if enabled { "mode apply gaming" } else { "mode apply desktop" });
+     let previous = ACTIVE.swap(enabled, Ordering::AcqRel);
+diff --git a/src-tauri/src/launcher.rs b/src-tauri/src/launcher.rs
+index 6386a56..a04539e 100644
+--- a/src-tauri/src/launcher.rs
++++ b/src-tauri/src/launcher.rs
+@@ -5774,6 +5774,8 @@ static PACKAGE_APP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
+ pub(crate) enum PackageRequest {
+     Game(u64),
+     App(u64),
++    /// A handheld's own button (ally_button.rs): no launch behind it that could be replaced.
++    Button,
+ }
+ 
+ #[cfg(windows)]
+@@ -5782,6 +5784,7 @@ impl PackageRequest {
+         match self {
+             Self::Game(serial) => game(serial),
+             Self::App(serial) => serial != 0 && serial == pending_app && app(serial),
++            Self::Button => crate::gaming_mode::active(),
+         }
+     }
+ 
+@@ -5905,6 +5908,41 @@ fn bring_started_app_forward(pid: u32, created: u64, owner: isize, ticket: Optio
+     });
+ }
+ 
++/// The ROG Ally's Armoury Crate button while Explorer is away (ally_button.rs): the app starts as it
++/// would from the Apps tab, and also comes in front of a game, since the player asked for it.
++#[cfg(windows)]
++pub(crate) fn open_armoury_crate(app: &AppHandle) -> Result<(), String> {
++    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
++    let entry = crate::apps::armoury_crate();
++    let game = crate::find_game(&app.state::<AppState>(), &format!("app:{}", entry.id()))
++        .unwrap_or_else(|| crate::apps::game_of(&entry, None));
++    if PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some() { return Err("something else is starting".into()); }
++    let front = unsafe { GetForegroundWindow() };
++    launch(app, &game, None, None)?;
++    mark_app_used(app, &game.id);
++    // From Aster's own screen the start above already brings it forward.
++    if window_owner(front) == std::process::id() { return Ok(()); }
++    // The start's own process, or the ones the app was then found with.
++    let processes = || {
++        let mut pids: Vec<u32> = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
++            .filter(|pending| pending.id == game.id).and_then(|pending| pending.pid).into_iter().collect();
++        pids.extend(PIDS.lock().unwrap_or_else(|e| e.into_inner()).get(&game.id).into_iter().flatten());
++        pids
++    };
++    let started = Instant::now();
++    while started.elapsed() < Duration::from_secs(20) {
++        // Another window came in front, the app's own included: nothing left to do.
++        if unsafe { GetForegroundWindow() } != front { return Ok(()); }
++        if let Some(window) = processes().into_iter().find_map(package_window) {
++            let taken = focus_window_firmly(window);
++            crate::log::info(&format!("Armoury Crate: brought forward={taken}"));
++            return Ok(());
++        }
++        std::thread::sleep(Duration::from_millis(150));
++    }
++    Err("Armoury Crate showed no window".into())
++}
++
+ // Only readiness work is repeatable. An error after dispatch can refer to an
+ // already running (or already crashed) process. Never follow it with ShellExecute.
+ #[cfg(windows)]
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 5132378..4b52cbb 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -81,6 +81,7 @@ mod app_controller;
+ mod external_keyboard;
+ mod aster_services;
+ mod music_portraits;
++mod ally_button;
+ mod apps;
+ mod art;
+ mod art_match;
+@@ -548,6 +549,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
+             user.apps.extend(found);
+             changed = true;
+         }
++        changed |= apps::armoury_crate_pad(&mut user);
+         if changed {
+             state.save_user(&user);
+         }
+@@ -3870,6 +3872,8 @@ pub fn run() {
+             std::thread::spawn(audio_devices::audio_control_refresh);
+             controller_drivers::log_at_startup();
+             if !isolated_qa { volume_watch::start(app.handle().clone()); }
++            #[cfg(windows)]
++            if !isolated_qa { ally_button::start(app.handle().clone()); }
+             if !isolated_qa { audio_devices::watch_devices(app.handle().clone()); }
+             art_shrink::start();
+             if !isolated_qa { art_cleanup::start(app.handle().clone()); }
+-- 
+2.43.0
+
