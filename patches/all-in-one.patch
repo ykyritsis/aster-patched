@@ -1067,7 +1067,7 @@ index 0000000..a0d2c1e
 +    }
 +}
 diff --git a/src-tauri/src/library/steam.rs b/src-tauri/src/library/steam.rs
-index f53264e..2f393c6 100644
+index f53264e..ab0659a 100644
 --- a/src-tauri/src/library/steam.rs
 +++ b/src-tauri/src/library/steam.rs
 @@ -56,7 +56,17 @@ fn manifest_game(root: &Path, apps: &Path, id: u32, path: &Path, text: &str, usa
@@ -1084,7 +1084,7 @@ index f53264e..2f393c6 100644
 +
 +/// The folder of the player's Steam collections (steam_hidden.rs), chosen as the play time's is.
 +pub(super) fn cloud_storage(linked: Option<u64>) -> Option<PathBuf> {
-+    let config = local_config_path(&steam_root()?, linked, crate::steam_local_stats::active_user())?;
++    let config = local_config_path(&steam_root()?, linked, crate::steam_local_stats::active_user()).ok().flatten()?;
 +    Some(config.parent()?.join("cloudstorage"))
  }
  
