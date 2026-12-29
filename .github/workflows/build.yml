@@ -45,12 +45,18 @@ jobs:
         working-directory: upstream
       - run: npm run build
         working-directory: upstream
+      - run: node --test --test-concurrency=3 src/*.test.mjs
+        shell: bash
+        working-directory: upstream
       - run: cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
         working-directory: upstream
       - name: Package and check the batch scripts
         shell: pwsh
         run: |
           ./collection/installer/package.ps1 -Aster ./upstream/src-tauri/target/release/aster.exe -Reader ./AsterLibraries.exe -OutDir ./package
+      - name: Verify batch installation and restore in a temporary folder
+        shell: pwsh
+        run: ./collection/installer/test.ps1 -Package ./package
       - uses: actions/upload-artifact@v4
         with:
           name: Aster-patched-1.3.5

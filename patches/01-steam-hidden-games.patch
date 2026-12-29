@@ -402,3 +402,245 @@ index 7051c94..fbdd386 100644
        { kind: "button", id: "installed-games", label: t("Manage installed games"), value: String(installedCount), run: () => setFlow("installedGames") },
        { kind: "group", label: t("Local games") },
        { kind: "button", id: "add", label: t("Add a game manually"), run: () => setFlow("add") },
+diff --git a/src/locales/translations/bg.json b/src/locales/translations/bg.json
+index d6f331a..16461f8 100644
+--- a/src/locales/translations/bg.json
++++ b/src/locales/translations/bg.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Скриване на скритите в Steam игри",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Скритите в Steam игри се скриват и в Aster. Можете да ги покажете отново от „Скрити игри“.",
+   "(edited)": "(редактирано)",
+   "(Spotify Premium users only)": "(само за потребители на Spotify Premium)",
+   "{amount} now": "{amount} сега",
+diff --git a/src/locales/translations/cs.json b/src/locales/translations/cs.json
+index 0cbd6d0..4686684 100644
+--- a/src/locales/translations/cs.json
++++ b/src/locales/translations/cs.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Skrýt hry skryté ve službě Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Hry skryté ve službě Steam se skryjí i v Asteru. Znovu je zobrazíte v části Skryté hry.",
+   "(edited)": "(upraveno)",
+   "(Spotify Premium users only)": "(jen pro uživatele Spotify Premium)",
+   "{amount} now": "Nyní {amount}",
+diff --git a/src/locales/translations/da.json b/src/locales/translations/da.json
+index 6c5816c..e7483ff 100644
+--- a/src/locales/translations/da.json
++++ b/src/locales/translations/da.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Skjul spil, der er skjult i Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Spil, du skjuler i Steam, skjules også i Aster. Du kan vise dem igen under Skjulte spil.",
+   "(edited)": "(redigeret)",
+   "(Spotify Premium users only)": "(kun for Spotify Premium-brugere)",
+   "{amount} now": "{amount} nu",
+diff --git a/src/locales/translations/el.json b/src/locales/translations/el.json
+index 9ad320b..2b39c00 100644
+--- a/src/locales/translations/el.json
++++ b/src/locales/translations/el.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Απόκρυψη κρυμμένων παιχνιδιών του Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Τα παιχνίδια που κρύβετε στο Steam κρύβονται και στο Aster. Μπορείτε να τα εμφανίσετε ξανά από τα Κρυμμένα παιχνίδια.",
+   "(edited)": "(επεξεργασμένο)",
+   "(Spotify Premium users only)": "(μόνο για χρήστες Spotify Premium)",
+   "{amount} now": "{amount} τώρα",
+diff --git a/src/locales/translations/es-419.json b/src/locales/translations/es-419.json
+index c452052..f89f4ef 100644
+--- a/src/locales/translations/es-419.json
++++ b/src/locales/translations/es-419.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Ocultar juegos ocultos en Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Los juegos que ocultes en Steam también se ocultarán en Aster. Puedes volver a mostrarlos desde Juegos ocultos.",
+   "(edited)": "(editado)",
+   "(Spotify Premium users only)": "(solo para usuarios de Spotify Premium)",
+   "{amount} now": "{amount} ahora",
+diff --git a/src/locales/translations/fi.json b/src/locales/translations/fi.json
+index eaa6dc5..4fcac45 100644
+--- a/src/locales/translations/fi.json
++++ b/src/locales/translations/fi.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Piilota Steamissa piilotetut pelit",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Steamissa piilottamasi pelit piilotetaan myös Asterissa. Saat ne takaisin näkyviin kohdasta Piilotetut pelit.",
+   "(edited)": "(muokattu)",
+   "(Spotify Premium users only)": "(vain Spotify Premium -käyttäjille)",
+   "{amount} now": "{amount} nyt",
+diff --git a/src/locales/translations/hu.json b/src/locales/translations/hu.json
+index a81d841..d3c1f03 100644
+--- a/src/locales/translations/hu.json
++++ b/src/locales/translations/hu.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Steamen elrejtett játékok elrejtése",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "A Steamen elrejtett játékok az Asterben sem látszanak. A Rejtett játékok között újra megjelenítheted őket.",
+   "(edited)": "(szerkesztve)",
+   "(Spotify Premium users only)": "(csak Spotify Premium-felhasználóknak)",
+   "{amount} now": "Most: {amount}",
+diff --git a/src/locales/translations/id.json b/src/locales/translations/id.json
+index a166b1d..2707aeb 100644
+--- a/src/locales/translations/id.json
++++ b/src/locales/translations/id.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Sembunyikan game yang disembunyikan di Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Game yang disembunyikan di Steam juga disembunyikan di Aster. Kamu bisa menampilkannya lagi dari Game tersembunyi.",
+   "(edited)": "(diedit)",
+   "(Spotify Premium users only)": "(hanya untuk pengguna Spotify Premium)",
+   "{amount} now": "{amount} sekarang",
+diff --git a/src/locales/translations/ja.json b/src/locales/translations/ja.json
+index 6165250..793b313 100644
+--- a/src/locales/translations/ja.json
++++ b/src/locales/translations/ja.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Steam で非表示にしたゲームを隠す",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Steam で非表示にしたゲームは Aster でも非表示になります。「非表示のゲーム」から再表示できます。",
+   "(edited)": "（編集済み）",
+   "(Spotify Premium users only)": "（Spotify Premiumユーザーのみ）",
+   "{amount} now": "現在 {amount}",
+diff --git a/src/locales/translations/ko.json b/src/locales/translations/ko.json
+index 96b8ac3..d8c618e 100644
+--- a/src/locales/translations/ko.json
++++ b/src/locales/translations/ko.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Steam에서 숨긴 게임 숨기기",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Steam에서 숨긴 게임은 Aster에서도 숨겨집니다. 숨긴 게임에서 다시 표시할 수 있습니다.",
+   "(edited)": "(수정됨)",
+   "(Spotify Premium users only)": "(Spotify Premium 사용자 전용)",
+   "{amount} now": "현재 {amount}",
+diff --git a/src/locales/translations/nb.json b/src/locales/translations/nb.json
+index dd9ed31..a4d7927 100644
+--- a/src/locales/translations/nb.json
++++ b/src/locales/translations/nb.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Skjul spill som er skjult i Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Spill du skjuler i Steam, skjules også i Aster. Du kan vise dem igjen under Skjulte spill.",
+   "(edited)": "(redigert)",
+   "(Spotify Premium users only)": "(kun for Spotify Premium-brukere)",
+   "{amount} now": "{amount} nå",
+diff --git a/src/locales/translations/nl.json b/src/locales/translations/nl.json
+index 643db64..55fa625 100644
+--- a/src/locales/translations/nl.json
++++ b/src/locales/translations/nl.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "In Steam verborgen games verbergen",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Games die je in Steam verbergt, worden ook in Aster verborgen. Je kunt ze weer tonen via Verborgen games.",
+   "(edited)": "(bewerkt)",
+   "(Spotify Premium users only)": "(alleen voor Spotify Premium-gebruikers)",
+   "{amount} now": "{amount} nu",
+diff --git a/src/locales/translations/pl.json b/src/locales/translations/pl.json
+index 7f2c45b..bbeb234 100644
+--- a/src/locales/translations/pl.json
++++ b/src/locales/translations/pl.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Ukryj gry ukryte na Steamie",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Gry ukryte na Steamie są też ukryte w Aster. Możesz je ponownie wyświetlić w sekcji Ukryte gry.",
+   "(edited)": "(edytowano)",
+   "(Spotify Premium users only)": "(tylko dla użytkowników Spotify Premium)",
+   "{amount} now": "{amount} teraz",
+diff --git a/src/locales/translations/pt-BR.json b/src/locales/translations/pt-BR.json
+index 1861ac5..791be9d 100644
+--- a/src/locales/translations/pt-BR.json
++++ b/src/locales/translations/pt-BR.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Ocultar jogos ocultos no Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Os jogos que você ocultar no Steam também ficarão ocultos no Aster. Você pode exibi-los novamente em Jogos ocultos.",
+   "(edited)": "(editado)",
+   "(Spotify Premium users only)": "(somente para usuários do Spotify Premium)",
+   "{amount} now": "{amount} agora",
+diff --git a/src/locales/translations/pt-PT.json b/src/locales/translations/pt-PT.json
+index ba41c99..7fd2a28 100644
+--- a/src/locales/translations/pt-PT.json
++++ b/src/locales/translations/pt-PT.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Ocultar jogos ocultos no Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Os jogos que ocultares no Steam também ficam ocultos no Aster. Podes voltar a mostrá-los em Jogos ocultos.",
+   "(edited)": "(editado)",
+   "(Spotify Premium users only)": "(apenas para utilizadores do Spotify Premium)",
+   "{amount} now": "{amount} agora",
+diff --git a/src/locales/translations/ro.json b/src/locales/translations/ro.json
+index 9fd314a..997a43f 100644
+--- a/src/locales/translations/ro.json
++++ b/src/locales/translations/ro.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Ascunde jocurile ascunse pe Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Jocurile ascunse pe Steam sunt ascunse și în Aster. Le poți afișa din nou din Jocuri ascunse.",
+   "(edited)": "(editat)",
+   "(Spotify Premium users only)": "(doar pentru utilizatorii Spotify Premium)",
+   "{amount} now": "{amount} acum",
+diff --git a/src/locales/translations/sv.json b/src/locales/translations/sv.json
+index 363d853..77794cf 100644
+--- a/src/locales/translations/sv.json
++++ b/src/locales/translations/sv.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Dölj spel som är dolda i Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Spel du döljer i Steam döljs också i Aster. Du kan visa dem igen under Dolda spel.",
+   "(edited)": "(redigerad)",
+   "(Spotify Premium users only)": "(endast för Spotify Premium-användare)",
+   "{amount} now": "{amount} nu",
+diff --git a/src/locales/translations/th.json b/src/locales/translations/th.json
+index 95507f4..6fe774d 100644
+--- a/src/locales/translations/th.json
++++ b/src/locales/translations/th.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "ซ่อนเกมที่ซ่อนไว้ใน Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "เกมที่คุณซ่อนใน Steam จะถูกซ่อนใน Aster ด้วย คุณสามารถแสดงเกมอีกครั้งได้จากเกมที่ซ่อนอยู่",
+   "(edited)": "(แก้ไขแล้ว)",
+   "(Spotify Premium users only)": "(เฉพาะผู้ใช้ Spotify Premium)",
+   "{amount} now": "{amount} ตอนนี้",
+diff --git a/src/locales/translations/tr.json b/src/locales/translations/tr.json
+index 5052118..9099ca1 100644
+--- a/src/locales/translations/tr.json
++++ b/src/locales/translations/tr.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Steam’de gizlenen oyunları gizle",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Steam’de gizlediğiniz oyunlar Aster’da da gizlenir. Gizli oyunlar bölümünden tekrar gösterebilirsiniz.",
+   "(edited)": "(düzenlendi)",
+   "(Spotify Premium users only)": "(yalnızca Spotify Premium kullanıcıları)",
+   "{amount} now": "Şimdi {amount}",
+diff --git a/src/locales/translations/uk.json b/src/locales/translations/uk.json
+index e40727f..1564631 100644
+--- a/src/locales/translations/uk.json
++++ b/src/locales/translations/uk.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Приховувати ігри, приховані в Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Ігри, які ви приховали в Steam, також приховуються в Aster. Їх можна знову показати в розділі «Приховані ігри».",
+   "(edited)": "(змінено)",
+   "(Spotify Premium users only)": "(лише для користувачів Spotify Premium)",
+   "{amount} now": "Зараз {amount}",
+diff --git a/src/locales/translations/vi.json b/src/locales/translations/vi.json
+index 2b9d8c1..0673fe7 100644
+--- a/src/locales/translations/vi.json
++++ b/src/locales/translations/vi.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "Ẩn trò chơi đã ẩn trên Steam",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "Trò chơi bạn ẩn trên Steam cũng sẽ bị ẩn trong Aster. Bạn có thể hiện lại chúng trong mục Trò chơi đã ẩn.",
+   "(edited)": "(đã chỉnh sửa)",
+   "(Spotify Premium users only)": "(chỉ dành cho người dùng Spotify Premium)",
+   "{amount} now": "Hiện {amount}",
+diff --git a/src/locales/translations/zh-CN.json b/src/locales/translations/zh-CN.json
+index a8747cd..e40bd4c 100644
+--- a/src/locales/translations/zh-CN.json
++++ b/src/locales/translations/zh-CN.json
+@@ -1,4 +1,6 @@
+ {
++  "Hide games hidden in Steam": "隐藏在 Steam 中隐藏的游戏",
++  "Games you hide in Steam disappear from Aster too. You can still show one again from Hidden games.": "你在 Steam 中隐藏的游戏也会在 Aster 中隐藏。你可以在“隐藏的游戏”中重新显示这些游戏。",
+   "(edited)": "（已编辑）",
+   "(Spotify Premium users only)": "（仅限 Spotify Premium 用户）",
+   "{amount} now": "当前 {amount}",

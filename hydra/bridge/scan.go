@@ -128,18 +128,32 @@ func (r *entry) setList(a []achievement) {
 
 type unlock struct {
 	Name string
-	Time any
+	Time any `json:"unlockedAt"`
 }
 type savedGame struct{ Unlocks []unlock }
 
 var validKey = regexp.MustCompile("^[a-z0-9-]{1,160}$")
 
+var keptID = regexp.MustCompile("^[0-9]+")
+var pictureID = regexp.MustCompile(`/apps/([0-9]+)(/|$)`)
+
+func kryotoApp(id string, pictures ...string) uint32 {
+	if n := keptID.FindString(id); n != "" {
+		return appID(n)
+	}
+	for _, p := range pictures {
+		if m := pictureID.FindStringSubmatch(p); m != nil {
+			return appID(m[1])
+		}
+	}
+	return 0
+}
 func kryoto(dir string) ([]entry, error) {
 	var games []struct {
-		ID, Title, InstallDir, Executable, Cover, Hero, Logo, Icon, SteamAppid, LaunchUrl string
-		PlaytimeSeconds                                                                   uint64
-		LastPlayed                                                                        any
-		Hidden                                                                            bool
+		ID, Title, InstallDir, Executable, Cover, Hero, Logo, Icon, Header, SteamAppid, LaunchUrl string
+		PlaytimeSeconds                                                                           uint64
+		LastPlayed                                                                                any
+		Hidden                                                                                    bool
 	}
 	if err := readJSON(filepath.Join(dir, "library.json"), &games); err != nil {
 		return nil, err
@@ -151,7 +165,7 @@ func kryoto(dir string) ([]entry, error) {
 		_ = readJSON(filepath.Join(cfg.SavesLocalDir, "achievements.json"), &saved)
 	}
 	var ledger struct{ Saved map[string][]string }
-	if cfg.AchievementsMode == "account" {
+	if cfg.AchievementsMode == "account" || cfg.AchievementsMode == "" {
 		_ = readJSON(filepath.Join(dir, "achievements-cloud.json"), &ledger)
 	}
 	out := []entry{}
@@ -163,7 +177,7 @@ func kryoto(dir string) ([]entry, error) {
 		if !filepath.IsAbs(exe) {
 			exe = filepath.Join(g.InstallDir, exe)
 		}
-		r := entry{ID: g.ID, Name: g.Title, Exe: exe, URL: "kryoto://library/" + g.ID, App: appID(g.SteamAppid), Last: timestamp(g.LastPlayed), Cover: g.Cover, Hero: g.Hero, Logo: g.Logo, Icon: g.Icon}
+		r := entry{ID: g.ID, Name: g.Title, Exe: exe, URL: "kryoto://library/" + g.ID, App: kryotoApp(g.SteamAppid, g.Cover, g.Hero, g.Header, g.Logo), Last: timestamp(g.LastPlayed), Cover: g.Cover, Hero: g.Hero, Logo: g.Logo, Icon: g.Icon}
 		r.Installed = playable(exe) || g.LaunchUrl != "" || (local(g.InstallDir) && isDir(g.InstallDir) && g.Executable == "")
 		r.Minutes = g.PlaytimeSeconds / 60
 		if r.App != 0 {
@@ -171,7 +185,7 @@ func kryoto(dir string) ([]entry, error) {
 				Name, DisplayName, Description string
 				Hidden                         bool
 			}
-			id := g.SteamAppid
+			id := strconv.FormatUint(uint64(r.App), 10)
 			_ = readJSON(filepath.Join(dir, "achievements", id+".json"), &defs)
 			unlocked := map[string]any{}
 			for _, u := range saved[id].Unlocks {

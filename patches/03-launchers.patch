@@ -298,3 +298,13 @@ index 60cee36..e3090b4 100644
 +  ["kryoto", "Kryoto"],
 +  ["ascendara", "Ascendara"],
    ["steam", "Steam"], ["epic", "Epic Games"], ["gog", "GOG"], ["xbox", "Xbox"], ["ubisoft", "Ubisoft Connect"],
+diff --git a/src/translations.test.mjs b/src/translations.test.mjs
+index 58e6354..a2a164c 100644
+--- a/src/translations.test.mjs
++++ b/src/translations.test.mjs
+@@ -61,2 +61,5 @@ const invariantKeys = new Map([
+   ["PlayStation Vita", "Sony's PlayStation Vita platform name."],
++  ["Ascendara", "Launcher brand."],
++  ["Hydra Neo", "Launcher brand."],
++  ["Kryoto", "Launcher brand."],
+   ["ROG", "Republic of Gamers logo in the startup screen picker."],
