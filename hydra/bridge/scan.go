@@ -43,6 +43,9 @@ func scan(provider string) error {
 			return err
 		}
 		for _, g := range gs {
+			if g.Shop == "steam" && len(summarize(g).List) == 0 {
+				g.List = localAchievements(g.ObjectID, g.ExecutablePath, nil, nil, true)
+			}
 			link := linkFor(g)
 			row := entry{ID: identity(link), Name: g.Title, URL: link, Exe: g.ExecutablePath, Cover: g.Cover, Hero: g.Hero, Logo: g.Logo, Icon: g.Icon, Last: timestamp(g.LastPlayed), stats: summarize(g)}
 			if g.Shop == "steam" {
@@ -181,38 +184,26 @@ func kryoto(dir string) ([]entry, error) {
 		r.Installed = playable(exe) || g.LaunchUrl != "" || (local(g.InstallDir) && isDir(g.InstallDir) && g.Executable == "")
 		r.Minutes = g.PlaytimeSeconds / 60
 		if r.App != 0 {
-			var defs []struct {
-				Name, DisplayName, Description string
-				Hidden                         bool
-			}
+			var defs []definition
 			id := strconv.FormatUint(uint64(r.App), 10)
-			_ = readJSON(filepath.Join(dir, "achievements", id+".json"), &defs)
-			unlocked := map[string]any{}
-			for _, u := range saved[id].Unlocks {
-				unlocked[u.Name] = u.Time
+			if readJSON(filepath.Join(dir, "achievements", id+".json"), &defs) != nil {
+				defs = nil
 			}
-			for _, name := range ledger.Saved[id] {
-				unlocked[name] = nil
-			}
+			var hits map[string]any
 			_, hasLocal := saved[id]
 			_, hasCloud := ledger.Saved[id]
-			if len(defs) > 0 && (hasLocal || hasCloud) {
-				var list []achievement
-				for _, d := range defs {
-					at, ok := unlocked[d.Name]
-					title, desc := d.DisplayName, d.Description
-					if title == "" {
-						title = d.Name
-					}
-					if d.Hidden && !ok {
-						title = "Hidden achievement"
-						desc = ""
-					}
-					list = append(list, achievement{Name: title, Description: desc, Unlocked: ok, Secret: d.Hidden && !ok, UnlockedAt: when(at)})
-				}
-				r.setList(list)
-			} else if len(unlocked) > 0 {
-				n := uint32(len(unlocked))
+			if hasLocal || hasCloud {
+				hits = map[string]any{}
+			}
+			for _, u := range saved[id].Unlocks {
+				hits[strings.ToLower(u.Name)] = u.Time
+			}
+			for _, name := range ledger.Saved[id] {
+				hits[strings.ToLower(name)] = nil
+			}
+			r.setList(localAchievements(id, exe, defs, hits, false))
+			if len(r.List) == 0 && len(hits) > 0 {
+				n := uint32(len(hits))
 				r.Unlocked = &n
 			}
 		}
@@ -223,11 +214,12 @@ func kryoto(dir string) ([]entry, error) {
 func isDir(p string) bool { f, e := os.Stat(p); return e == nil && f.IsDir() }
 
 type watcher struct {
-	Appid        string
+	Appid        any
 	Achievements []struct {
-		Message, Description, AchID string
-		Achieved                    bool
-		UnlockTime                  any
+		Message, Description, AchID, Icon string
+		Hidden                            any
+		Achieved                          bool
+		UnlockTime                        any
 	}
 }
 type ascGame struct {
@@ -260,8 +252,9 @@ func ascRow(g ascGame, folder string, custom bool) entry {
 	if !custom {
 		_ = readJSON(filepath.Join(folder, "achievements.ascendara.json"), &w)
 	}
-	r.App = appID(w.Appid)
+	r.App = appID(fmt.Sprint(w.Appid))
 	var list []achievement
+	seen := map[string]bool{}
 	for _, a := range w.Achievements {
 		name := a.Message
 		if name == "" {
@@ -270,7 +263,20 @@ func ascRow(g ascGame, folder string, custom bool) entry {
 		if name == "" {
 			continue
 		}
-		list = append(list, achievement{Name: name, Description: a.Description, Unlocked: a.Achieved, UnlockedAt: when(a.UnlockTime)})
+		if a.AchID != "" && seen[a.AchID] {
+			continue
+		}
+		seen[a.AchID] = true
+		secret := !a.Achieved && (a.Hidden == true || a.Hidden == float64(1) || a.Hidden == "1")
+		if secret {
+			name = "Hidden achievement"
+			a.Description = ""
+			a.Icon = ""
+		}
+		if !a.Achieved {
+			a.UnlockTime = nil
+		}
+		list = append(list, achievement{Name: name, Description: a.Description, Icon: webIcon(a.Icon), Secret: secret, Unlocked: a.Achieved, UnlockedAt: when(a.UnlockTime)})
 	}
 	r.setList(list)
 	art := func(names ...string) string {

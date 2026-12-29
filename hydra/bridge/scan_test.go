@@ -61,3 +61,34 @@ func TestAscendara(t *testing.T) {
 		t.Fatal(rows, e)
 	}
 }
+
+func TestAchievementSources(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("LOCALAPPDATA", root)
+	t.Setenv("APPDATA", root)
+	fixture(t, filepath.Join(root, "steam_settings", "achievements.json"), []any{
+		map[string]any{"name": "WIN", "displayName": "Won"},
+		map[string]any{"name": "SECRET", "displayName": "Spoiler", "hidden": 1}})
+	fixture(t, filepath.Join(root, "hydra-neo", "achievement-hook", "620", "achievements.json"), map[string]any{"win": map[string]any{"earned": true, "earned_time": 1700000000}})
+	exe := filepath.Join(root, "Game.exe")
+	list := localAchievements("620", exe, nil, nil, true)
+	if len(list) != 2 || !list[0].Unlocked || *list[0].UnlockedAt != 1700000000 || !list[1].Secret || list[1].Name == "Spoiler" {
+		t.Fatal(list)
+	}
+	if localAchievements("620", exe, nil, nil, false) != nil {
+		t.Fatal("Hydra data leaked into Kryoto")
+	}
+	fixture(t, filepath.Join(root, "GSE Saves", "620", "achievements.json"), map[string]any{"Win": map[string]any{"earned": true}})
+	list = localAchievements("620", exe, nil, nil, false)
+	if len(list) != 2 || !list[0].Unlocked {
+		t.Fatal(list)
+	}
+	var g ascGame
+	if json.Unmarshal([]byte(`{"game":"Title","achievementWatcher":{"appid":620,"achievements":[{"message":"A","achID":"id","achieved":false,"hidden":1,"unlockTime":"100"},{"achID":"id"}]}}`), &g) != nil {
+		t.Fatal("fixture")
+	}
+	row := ascRow(g, root, true)
+	if row.App != 620 || len(row.List) != 1 || !row.List[0].Secret || row.List[0].UnlockedAt != nil {
+		t.Fatal(row)
+	}
+}

@@ -125,11 +125,13 @@ func linkFor(g game) string {
 }
 
 type achievement struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Secret      bool   `json:"secret"`
-	Unlocked    bool   `json:"unlocked"`
-	UnlockedAt  *int64 `json:"unlockedAt"`
+	Icon        string   `json:"icon,omitempty"`
+	Rarity      *float64 `json:"rarity,omitempty"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Secret      bool     `json:"secret"`
+	Unlocked    bool     `json:"unlocked"`
+	UnlockedAt  *int64   `json:"unlockedAt"`
 }
 type stats struct {
 	Installed bool          `json:"installed"`

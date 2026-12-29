@@ -27,7 +27,7 @@ set "READER_SHA=__READER_SHA__"
  "$app=Join-Path $dir 'aster.exe'; $reader=Join-Path $dir 'AsterLibraries.exe';" ^
  "$bak=Join-Path $dir 'aster-original-1.3.5.bak'; $stamp=$bak+'.sha256';" ^
  "$src=Join-Path $env:PATCH_DIR 'aster.exe'; $tool=Join-Path $env:PATCH_DIR 'AsterLibraries.exe';" ^
- "foreach($p in @($dir,$app,$reader,$bak,$stamp)){NoLink $p};" ^
+ "$prefs=Join-Path $dir 'aster-patches.txt'; foreach($p in @($dir,$app,$reader,$bak,$stamp,$prefs)){NoLink $p};" ^
  "if (!(Test-Path -LiteralPath $app -PathType Leaf)){throw ('Aster 1.3.5 was not found at '+$app)};" ^
  "$version=(Get-Item -LiteralPath $app).VersionInfo.FileVersion;" ^
  "if ($version -notmatch '^1\.3\.5(\.0)?$') {throw ('Expected Aster 1.3.5. Found '+$version)};" ^
@@ -35,23 +35,30 @@ set "READER_SHA=__READER_SHA__"
  "Write-Host 'Aster 1.3.5' $env:PATCH_MODE; Write-Host 'Target:' $dir; Write-Host 'Current SHA256:' $current;" ^
  "if ($install) {" ^
  " AssertFile $src $env:APP_SHA; AssertFile $tool $env:READER_SHA;" ^
- " if ($current -eq $env:APP_SHA) {throw 'Already installed.'};" ^
- " foreach($p in @($bak,$stamp,$reader)){if(Test-Path -LiteralPath $p){throw ('Restore the previous patch first. Existing file: '+$p)}};" ^
- " Write-Host 'Back up aster.exe and its hash, replace aster.exe and add AsterLibraries.exe.'; Write-Host 'Patched SHA256:' $env:APP_SHA; Write-Host 'Reader SHA256:' $env:READER_SHA;" ^
+ " $change=$current -eq $env:APP_SHA;" ^
+ " if ($change){AssertFile $reader $env:READER_SHA; AssertFile $bak (Get-Content -LiteralPath $stamp -Raw).Trim()} else {" ^
+ " foreach($p in @($bak,$stamp,$reader,$prefs)){if(Test-Path -LiteralPath $p){throw ('Restore the previous patch first. Existing file: '+$p)}};" ^
+ " Write-Host 'Back up aster.exe and its hash, replace aster.exe and add AsterLibraries.exe.'; };" ^
+ " Write-Host 'A = All    1 Hydra Neo    2 Kryoto    3 Ascendara    4 RecompLauncher    5 Steam hidden games';" ^
+ " [Console]::WriteLine('Choose A or numbers together (e.g. 124). Enter cancels.'); $pick=[Console]::ReadLine();" ^
+ " if (!$pick){exit 0}; if ($pick -match '^(a|all)$'){$pick='12345'}; if ($pick -notmatch '^[1-5]+$'){throw 'Invalid selection'};" ^
+ " $names=@('hydra','kryoto','ascendara','recomp','steam'); $selected=($names | Where-Object {$pick.Contains([string]([array]::IndexOf($names,$_)+1))}) -join ' ';" ^
+ " Write-Host 'Save enabled modules in' $prefs ':' $selected; Write-Host 'Patched SHA256:' $env:APP_SHA; Write-Host 'Reader SHA256:' $env:READER_SHA;" ^
  "} else {" ^
  " AssertFile $app $env:APP_SHA; AssertFile $reader $env:READER_SHA; $original=(Get-Content -LiteralPath $stamp -Raw).Trim(); AssertFile $bak $original;" ^
- " Write-Host 'Restore the verified original and remove the patch reader and backup files.'; Write-Host 'Original SHA256:' $original;" ^
+ " Write-Host 'Restore the verified original and remove the patch reader, selection and backup files.'; Write-Host 'Original SHA256:' $original;" ^
  "};" ^
  "if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Program Files needs administrator access. Right-click the BAT and choose Run as administrator.'};" ^
  "[Console]::WriteLine('Type YES to continue'); if ([Console]::ReadLine() -cne 'YES') {Write-Host 'Cancelled.';exit 0};" ^
  "CheckClosed; AssertFile $app $current;" ^
  "if ($install) {" ^
+ " if ($change){AssertFile $reader $env:READER_SHA; [IO.File]::WriteAllText($prefs,$selected); Write-Host 'Selection updated. Refresh the library.'; exit 0};" ^
  " [IO.File]::Copy($app,$bak); AssertFile $bak $current; [IO.File]::WriteAllText($stamp,$current);" ^
- " try { [IO.File]::Copy($tool,$reader); AssertFile $reader $env:READER_SHA; [IO.File]::Copy($src,$app,$true); AssertFile $app $env:APP_SHA }" ^
+ " try { [IO.File]::Copy($tool,$reader); AssertFile $reader $env:READER_SHA; [IO.File]::Copy($src,$app,$true); AssertFile $app $env:APP_SHA; [IO.File]::WriteAllText($prefs,$selected) }" ^
  " catch { AssertFile $bak $current; [IO.File]::Copy($bak,$app,$true); AssertFile $app $current; if ((Test-Path -LiteralPath $reader) -and (HashFile $reader) -eq $env:READER_SHA) { [IO.File]::Delete($reader) }; throw }" ^
  "} else {" ^
  " AssertFile $bak $original; AssertFile $reader $env:READER_SHA; [IO.File]::Copy($bak,$app,$true); AssertFile $app $original;" ^
- " [IO.File]::Delete($reader); [IO.File]::Delete($stamp); [IO.File]::Delete($bak)" ^
+ " [IO.File]::Delete($reader); [IO.File]::Delete($prefs); [IO.File]::Delete($stamp); [IO.File]::Delete($bak)" ^
  "}; Write-Host 'Done. Open Aster normally.'" ^
  "} catch {Write-Host 'Stopped:' $_.Exception.Message; exit 1}"
 set "RESULT=%errorlevel%"

@@ -23,6 +23,7 @@ if ($body.Contains('GetFolderPath') -or !$body.Contains('$env:TEST_ASTER_PARENT'
 $env:TEST_ASTER_PARENT=$work
 [IO.File]::WriteAllText($bat,$body,[Text.Encoding]::ASCII)
 function Invoke-Check($name,$answer,$success) {
+  if ($name -eq 'Install.bat') { $answer = "14`r`n$answer" }
   $answer | & (Join-Path $work $name)
   if (($LASTEXITCODE -eq 0) -ne $success) {throw "Unexpected exit from $name"}
 }
@@ -35,7 +36,8 @@ if ((Test-Path $backup) -or (Test-Path $reader) -or (Get-FileHash $target).Hash 
 Copy-Item (Join-Path $Package 'AsterLibraries.exe') $tool -Force
 Invoke-Check 'Install.bat' 'YES' $true
 if ((Get-FileHash $backup).Hash -ne $original -or (Get-FileHash $target).Hash -ne (Get-FileHash $source).Hash){throw 'Backup or install mismatch'}
-Invoke-Check 'Install.bat' 'YES' $false
+Invoke-Check 'Install.bat' 'YES' $true
+if ((Get-Content (Join-Path $mock 'aster-patches.txt') -Raw) -ne 'hydra recomp') {throw 'Selection mismatch'}
 [IO.File]::AppendAllText($reader,'mismatch')
 Invoke-Check 'Restore.bat' 'YES' $false
 Copy-Item (Join-Path $work 'AsterLibraries.exe') $reader -Force
