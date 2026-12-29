@@ -21,7 +21,12 @@ jobs:
           New-Item -ItemType Directory -Path $fixture | Out-Null
           $sample = Join-Path $fixture 'sample.dll'
           $reader = Join-Path $fixture 'reader.bin'
-          Add-Type -TypeDefinition '[assembly: System.Reflection.AssemblyFileVersion("1.3.5.0")] public class AsterFixture {}' -OutputAssembly $sample
+          $cs = Join-Path $fixture 'sample.cs'
+          [IO.File]::WriteAllText($cs, '[assembly: System.Reflection.AssemblyVersion("1.3.5.0")] [assembly: System.Reflection.AssemblyFileVersion("1.3.5.0")] public class AsterFixture {}')
+          # The Windows compiler emits the Win32 VERSIONINFO resource used by FileVersionInfo.
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:library "/out:$sample" $cs
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create versioned test file' }
+          Write-Host 'Fixture file version:' (Get-Item $sample).VersionInfo.FileVersion
           [IO.File]::WriteAllText($reader, 'fixture scanner')
           $package = Join-Path $fixture 'package'
           ./installer/package.ps1 -Aster $sample -Reader $reader -OutDir $package
