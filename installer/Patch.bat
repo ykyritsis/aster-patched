@@ -1,5 +1,7 @@
 @echo off
 setlocal
+rem Only use the Windows PowerShell modules for this process, including when called by pwsh.
+set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules"
 rem Both SHA-256 values are filled by the build from the actual binaries.
 rem Inspect this file before running. All file changes are under Program Files\Aster.
 set "PATCH_DIR=%~dp0"
@@ -9,7 +11,13 @@ set "READER_SHA=__READER_SHA__"
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -Command ^
  "$ErrorActionPreference='Stop';" ^
  "try {" ^
- "function HashFile($p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash };" ^
+ "function HashFile($p) {" ^
+ " $sha=[System.Security.Cryptography.SHA256]::Create();" ^
+ " try { $stream=[IO.File]::OpenRead($p);" ^
+ "   try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }" ^
+ "   finally { $stream.Dispose() }" ^
+ " } finally { $sha.Dispose() }" ^
+ "};" ^
  "function AssertFile($p,$digest) { if ((HashFile $p) -ne $digest) { throw ('Unexpected file or checksum mismatch: '+$p) } };" ^
  "function CheckClosed { if (Get-Process -Name aster,AsterLibraries -ErrorAction SilentlyContinue) {throw 'Quit Aster and try again.'} };" ^
  "function NoLink($p) { if ((Test-Path -LiteralPath $p) -and ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw ('Refusing a linked path: '+$p)} };" ^
@@ -35,7 +43,7 @@ set "READER_SHA=__READER_SHA__"
  " Write-Host 'Restore the verified original and remove the patch reader and backup files.'; Write-Host 'Original SHA256:' $original;" ^
  "};" ^
  "if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Program Files needs administrator access. Right-click the BAT and choose Run as administrator.'};" ^
- "if ((Read-Host 'Type YES to continue') -cne 'YES') {Write-Host 'Cancelled.';exit 0};" ^
+ "[Console]::WriteLine('Type YES to continue'); if ([Console]::ReadLine() -cne 'YES') {Write-Host 'Cancelled.';exit 0};" ^
  "CheckClosed; AssertFile $app $current;" ^
  "if ($install) {" ^
  " [IO.File]::Copy($app,$bak); AssertFile $bak $current; [IO.File]::WriteAllText($stamp,$current);" ^

@@ -28,6 +28,11 @@ function Invoke-Check($name,$answer,$success) {
 }
 Invoke-Check 'Install.bat' 'NO' $true
 if ((Test-Path $backup) -or (Get-FileHash $target).Hash -ne $original){throw 'Cancel changed files'}
+$tool=Join-Path $work 'AsterLibraries.exe'
+[IO.File]::AppendAllText($tool,'altered package')
+Invoke-Check 'Install.bat' 'YES' $false
+if ((Test-Path $backup) -or (Test-Path $reader) -or (Get-FileHash $target).Hash -ne $original){throw 'Bad package changed files'}
+Copy-Item (Join-Path $Package 'AsterLibraries.exe') $tool -Force
 Invoke-Check 'Install.bat' 'YES' $true
 if ((Get-FileHash $backup).Hash -ne $original -or (Get-FileHash $target).Hash -ne (Get-FileHash $source).Hash){throw 'Backup or install mismatch'}
 Invoke-Check 'Install.bat' 'YES' $false
