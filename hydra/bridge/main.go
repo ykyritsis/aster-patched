@@ -22,6 +22,8 @@ import (
 
 type object map[string]json.RawMessage
 type game struct {
+	Cover, Hero, Logo, Icon                                                         string `json:"-"`
+	LastPlayed                                                                      any    `json:"lastTimePlayed"`
 	Shop, ObjectID, Title, ExecutablePath                                           string
 	IsDeleted, IsConcealed                                                          bool
 	PlayTimeInMilliseconds, SteamPlayTimeInMilliseconds, EpicPlayTimeInMilliseconds float64
@@ -67,6 +69,15 @@ func readGames(dir string) ([]game, int, error) {
 		key := g.Shop + ":" + g.ObjectID
 		if v, e := db.Get([]byte("!gameShopAssets!"+key), nil); e == nil {
 			var assets object
+			if json.Unmarshal(v, &assets) == nil {
+				g.Cover = field(assets, "libraryImageUrl")
+				if g.Cover == "" {
+					g.Cover = field(assets, "coverImageUrl")
+				}
+				g.Hero = field(assets, "libraryHeroImageUrl")
+				g.Logo = field(assets, "logoImageUrl")
+				g.Icon = field(assets, "iconUrl")
+			}
 			if json.Unmarshal(v, &assets) == nil && strings.TrimSpace(field(assets, "title")) != "" {
 				g.Title = field(assets, "title")
 			}
@@ -403,6 +414,13 @@ func run() error {
 	return nil
 }
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--scan" {
+		if err := scan(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	err := run()
 	if err != nil {
 		fmt.Println("Stopped:", err)

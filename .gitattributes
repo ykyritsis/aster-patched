@@ -1,3 +1,4 @@
 *.cmd -text
 *.patch -text
 *.zip binary
+*.bat text eol=crlf
