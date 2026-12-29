@@ -1,40 +1,17 @@
-From cb37c1346fa04372f836ec636b5428b65f817206 Mon Sep 17 00:00:00 2001
-From: ykyritsis <ykyritsis@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 12:21:55 +1100
-Subject: [PATCH] Keep games hidden in Steam hidden in Aster
-
-Reads Steam's own hidden collection (cloud-storage-namespace-1.json and its .modified copy) for the linked or active account. On by default, with a switch in Settings > Library. A game shown again in Aster stays shown.
----
- src-tauri/src/aster_backup.rs           |   4 +-
- src-tauri/src/launcher.rs               |   7 +-
- src-tauri/src/lib.rs                    |  11 +-
- src-tauri/src/library/mod.rs            |   1 +
- src-tauri/src/library/steam.rs          |  12 +-
- src-tauri/src/library/steam_hidden.rs   | 153 ++++++++++++++++++++++++
- src-tauri/src/library/watch.rs          |   6 +-
- src-tauri/src/store.rs                  |   6 +
- src/components/SettingsContext.tsx      |   1 +
- src/components/SettingsShortcutIcon.tsx |   1 +
- src/locales/library-view.ts             |   4 +
- src/types.ts                            |   2 +
- src/views/Settings.tsx                  |   2 +
- 13 files changed, 202 insertions(+), 8 deletions(-)
- create mode 100644 src-tauri/src/library/steam_hidden.rs
-
 diff --git a/src-tauri/src/aster_backup.rs b/src-tauri/src/aster_backup.rs
-index abc31ae..cbe8c7e 100644
+index c543fbc..28ce453 100644
 --- a/src-tauri/src/aster_backup.rs
 +++ b/src-tauri/src/aster_backup.rs
 @@ -45,7 +45,7 @@ const SIMPLE_PREFS: &[&str] = &[
      "dimUninstalled", "emulationCoverShape", "outputMainInGaming", "setupPad", "homeShortcut", "interfaceSoundsVolume",
      "ambientKids", "cinemaEngine", "cinemaSeekSeconds", "cinemaShoulderSeekSeconds", "cinemaVideoFullscreen", "compactTabs",
      "gameThemeInHome", "gameThemeVolume", "launchSoundbiteVolume", "padHaptics", "youtubeDefaultArt",
--    "keyboardLayout", "readNoticesAloud", "musicAutoStage",
-+    "keyboardLayout", "readNoticesAloud", "musicAutoStage", "steamHiddenGames",
+-    "gamingLockOnExit", "keyboardLayout", "readNoticesAloud", "musicAutoStage", "performanceOverlay", "performanceOverlayStyle", "performanceOverlayBackground", "performanceOverlayColor",
++    "gamingLockOnExit", "keyboardLayout", "readNoticesAloud", "musicAutoStage", "steamHiddenGames", "performanceOverlay", "performanceOverlayStyle", "performanceOverlayBackground", "performanceOverlayColor",
  ];
  /// Choices with a shape of their own (the person's tabs, the equalizer, the news feeds, what each artwork
  /// source is filtered by, launch options, chosen trailers): carried as they are, entry by entry, and an entry
-@@ -367,6 +367,7 @@ fn snapshot(state: &AppState, timestamp: u64) -> Result<(Manifest, Media), Strin
+@@ -369,6 +369,7 @@ fn snapshot(state: &AppState, timestamp: u64) -> Result<(Manifest, Media), Strin
          let mut game = Map::new();
          if meta.favorite { game.insert("favorite".into(), true.into()); }
          if meta.hidden { game.insert("hidden".into(), true.into()); }
@@ -42,7 +19,7 @@ index abc31ae..cbe8c7e 100644
          if meta.tracked_minutes > 0 { game.insert("trackedMinutes".into(), meta.tracked_minutes.into()); }
          if let Some(at) = meta.last_played { game.insert("lastPlayed".into(), at.into()); }
          for (key, text) in [("displayName", &meta.display_name), ("sortAs", &meta.sort_as), ("userTag", &meta.user_tag)] {
-@@ -568,6 +569,7 @@ fn restore(state: &AppState, path: &Path) -> Result<BackupInfo, String> {
+@@ -571,6 +572,7 @@ fn restore(state: &AppState, path: &Path) -> Result<BackupInfo, String> {
          let meta = user.meta.entry(id.clone()).or_default();
          if game["favorite"] == true { meta.favorite = true; }
          if game["hidden"] == true { meta.hidden = true; }
@@ -51,10 +28,10 @@ index abc31ae..cbe8c7e 100644
          if let Some(at) = game["lastPlayed"].as_i64().filter(|at| *at > 0) { meta.last_played = Some(meta.last_played.map_or(at, |now| now.max(at))); }
          let text = |key: &str| game[key].as_str().filter(|text| !text.is_empty() && text.len() <= 300 && plain_text(text)).map(str::to_owned);
 diff --git a/src-tauri/src/launcher.rs b/src-tauri/src/launcher.rs
-index 6386a56..4acc122 100644
+index 83688a7..905053e 100644
 --- a/src-tauri/src/launcher.rs
 +++ b/src-tauri/src/launcher.rs
-@@ -3460,10 +3460,11 @@ pub(crate) fn discard_pending_child(app: &AppHandle, id: &str, process: crate::a
+@@ -3548,10 +3548,11 @@ pub(crate) fn discard_pending_child(app: &AppHandle, id: &str, process: crate::a
  /// only learns it at the next library read; the copy alone covers launchers hidden by default.
  fn hidden_ids(app: &AppHandle) -> HashSet<String> {
      let state = app.state::<AppState>();
@@ -70,10 +47,10 @@ index 6386a56..4acc122 100644
  
  fn followed_despite_hidden(ignored: &HashSet<String>, launched: &HashSet<&str>, id: &str) -> bool {
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index 5132378..2a5a0ed 100644
+index f73b998..c29c447 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -349,6 +349,7 @@ fn snapshot_inner(state: &AppState, include_covers: bool) -> Vec<Game> {
+@@ -422,6 +422,7 @@ fn snapshot_inner(state: &AppState, include_covers: bool) -> Vec<Game> {
      emulators::remove_stale_emulation_rows(&mut games, &user);
      external_stores::merge(&mut games, &cache.owned_external, &user.accounts, &user.settings.sources);
      library::apply_meta(&mut games, &user, &cache.art);
@@ -81,15 +58,15 @@ index 5132378..2a5a0ed 100644
      if games.iter().any(|game| user.meta.get(&game.id).is_some_and(|meta| meta.display_name.is_some() || meta.sort_as.is_some())) {
          games.sort_by_cached_key(|game| library::title_sort_key(game.sort_as.as_deref().unwrap_or(&game.name)));
      }
-@@ -526,6 +527,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
+@@ -610,6 +611,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
          }
      });
      let mut scan = library::scan_all(&settings, &custom, steam_profile);
 +    let steam_hidden = settings.sources.steam.then(|| library::steam_hidden::read(steam_profile)).flatten();
      store_game_operations::scan_installed(app, &mut scan.games, &settings.sources);
+     library::keep_last_playtime(&state.cache.lock().unwrap().library, &mut scan.games, &scan.unread_playtime);
      // A store that could not be read keeps the games it had: no game vanishes, none comes back as "new".
-     if !scan.unreadable.is_empty() || !scan.partial.is_empty() {
-@@ -653,6 +655,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
+@@ -746,6 +748,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
          // A game moving to another folder keeps the entry it had until its move is over.
          library::moving::hold(&cache.library, &mut scan.games, None);
          scan.games.sort_by_key(|game| library::sort_key(&game.name));
@@ -97,7 +74,7 @@ index 5132378..2a5a0ed 100644
          let t = now();
          for g in scan.games.iter().filter(|g| g.installed) {
              // A game the scan hides by default stays hidden until the player says otherwise.
-@@ -2057,12 +2060,18 @@ fn ea_achievement_offer(state: &AppState, game: &Game) -> String {
+@@ -2162,12 +2165,18 @@ fn ea_achievement_offer(state: &AppState, game: &Game) -> String {
  
  #[tauri::command]
  fn set_flag(state: State<'_, AppState>, id: String, flag: String, value: bool) -> Result<(), String> {
@@ -118,7 +95,7 @@ index 5132378..2a5a0ed 100644
      }
      user.meta.insert(id.clone(), changed);
 diff --git a/src-tauri/src/library/mod.rs b/src-tauri/src/library/mod.rs
-index 4b7961a..b8aeb05 100644
+index a7587df..10df27d 100644
 --- a/src-tauri/src/library/mod.rs
 +++ b/src-tauri/src/library/mod.rs
 @@ -12,6 +12,7 @@ pub(crate) use amazon_itch::{cave_state, CaveState};
@@ -130,10 +107,10 @@ index 4b7961a..b8aeb05 100644
      launcher_installed_list as epic_installed_list, launcher_record as epic_launcher_record};
  
 diff --git a/src-tauri/src/library/steam.rs b/src-tauri/src/library/steam.rs
-index a2591c3..2064a58 100644
+index f53264e..2f393c6 100644
 --- a/src-tauri/src/library/steam.rs
 +++ b/src-tauri/src/library/steam.rs
-@@ -55,7 +55,17 @@ fn manifest_game(root: &Path, apps: &Path, id: u32, path: &Path, text: &str, usa
+@@ -56,7 +56,17 @@ fn manifest_game(root: &Path, apps: &Path, id: u32, path: &Path, text: &str, usa
  #[cfg(windows)]
  pub(crate) fn watched_folders() -> Vec<PathBuf> {
      let Some(root) = steam_root() else { return Vec::new() };
@@ -312,7 +289,7 @@ index 0000000..2690835
 +    }
 +}
 diff --git a/src-tauri/src/library/watch.rs b/src-tauri/src/library/watch.rs
-index 74c4676..f12e8da 100644
+index eb9d221..9bd5dcf 100644
 --- a/src-tauri/src/library/watch.rs
 +++ b/src-tauri/src/library/watch.rs
 @@ -389,6 +389,7 @@ mod native {
@@ -320,13 +297,13 @@ index 74c4676..f12e8da 100644
          crate::store_game_operations::scan_installed(app, &mut scan.games, &only);
          crate::allow_assets(app, &scan.asset_dirs);
 +        let steam_hidden = stores.contains(&"steam").then(|| super::super::steam_hidden::read(steam_profile)).flatten();
-         let changed = {
-             let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
-             let mut user = state.user.lock().unwrap_or_else(|e| e.into_inner());
-@@ -402,10 +403,11 @@ mod native {
-             super::super::moving::hold(&cache.library, &mut scan.games, Some(stores.as_slice()));
-             // A store that could not be read, wholly or in part, keeps the games it had.
-             super::super::keep_last_known(&cache.library, &mut scan.games, &scan.unreadable, &scan.partial);
+         // The folders keep_last_known needs below: asked here, never with the locks taken. A sleeping drive takes
+         // seconds to answer, a share that is gone takes long every time.
+         let mut there = std::collections::HashMap::new();
+@@ -416,10 +417,11 @@ mod native {
+             super::super::keep_last_known_in(&cache.library, &mut scan.games, &scan.unreadable, &scan.partial,
+                 |dir| there.get(dir).copied().unwrap_or(true));
+             super::super::keep_last_playtime(&cache.library, &mut scan.games, &scan.unread_playtime);
 -            let changed = merge_stores(&mut cache.library, &stores, scan.games);
 +            let hidden_changed = super::super::steam_hidden::remember(&mut cache, &mut user, steam_hidden);
 +            let changed = merge_stores(&mut cache.library, &stores, scan.games) || hidden_changed;
@@ -338,7 +315,7 @@ index 74c4676..f12e8da 100644
                      let meta = user.meta.entry(game.id.clone()).or_insert_with(|| {
                          user_changed = true;
 diff --git a/src-tauri/src/store.rs b/src-tauri/src/store.rs
-index 632b437..331dc28 100644
+index fadbe50..afbf88b 100644
 --- a/src-tauri/src/store.rs
 +++ b/src-tauri/src/store.rs
 @@ -69,6 +69,9 @@ impl Default for Settings {
@@ -351,7 +328,7 @@ index 632b437..331dc28 100644
      /// Minutes Aster measured itself, summed across sessions.
      pub tracked_minutes: u64,
      pub last_played: Option<i64>,
-@@ -342,6 +345,9 @@ pub struct Cache {
+@@ -352,6 +355,9 @@ pub struct Cache {
      pub details: HashMap<u32, serde_json::Value>,
      /// Last good answer from each store account, used when it can't be reached.
      pub owned_steam: Vec<crate::accounts::OwnedSteam>,
@@ -362,7 +339,7 @@ index 632b437..331dc28 100644
      #[serde(skip_serializing_if = "Option::is_none")]
      pub(crate) steam_catalog_tag: Option<[u8; 16]>,
 diff --git a/src/components/SettingsContext.tsx b/src/components/SettingsContext.tsx
-index 87d9596..d9c07f8 100644
+index 343ad47..497ea7a 100644
 --- a/src/components/SettingsContext.tsx
 +++ b/src/components/SettingsContext.tsx
 @@ -23,6 +23,7 @@ const help: Record<string, readonly [string, string]> = {
@@ -374,10 +351,10 @@ index 87d9596..d9c07f8 100644
    "artwork-sources": ["photo", "Customize your games with community covers, backgrounds, logos and icons."],
    "refresh-vertical-covers": ["portraitSearch", "Find portrait artwork for games that lack a vertical cover."],
 diff --git a/src/components/SettingsShortcutIcon.tsx b/src/components/SettingsShortcutIcon.tsx
-index 34271cb..35bec61 100644
+index 6fcca69..ea5a995 100644
 --- a/src/components/SettingsShortcutIcon.tsx
 +++ b/src/components/SettingsShortcutIcon.tsx
-@@ -37,6 +37,7 @@ const settingsIcons: Record<string, string> = {
+@@ -40,6 +40,7 @@ const settingsIcons: Record<string, string> = {
    "rescan": "library",
    "add": "square-plus",
    "hidden-games": "eye-off",
@@ -386,7 +363,7 @@ index 34271cb..35bec61 100644
    "installed-games": "server",
    "installed-drive": "server-2",
 diff --git a/src/locales/library-view.ts b/src/locales/library-view.ts
-index 5099e55..6781fcc 100644
+index 473cb34..4825599 100644
 --- a/src/locales/library-view.ts
 +++ b/src/locales/library-view.ts
 @@ -3,6 +3,10 @@ import type { Catalog } from "../i18n";
@@ -401,23 +378,22 @@ index 5099e55..6781fcc 100644
    ["{name} is playing", "{name} sta giocando", "{name} joue", "{name} spielt", "{name} está jugando", "{name} играет"],
    ["Installed (collection)", "Installati", "Installés", "Installiert", "Instalados", "Установленные"],
 diff --git a/src/types.ts b/src/types.ts
-index 12bb0ac..bc000ed 100644
+index e9bce50..8ca24a9 100644
 --- a/src/types.ts
 +++ b/src/types.ts
-@@ -346,6 +346,8 @@ export interface AsterSettings {
-   gameCompositorOff?: Record<string, boolean>;
+@@ -356,6 +356,7 @@ export interface AsterSettings {
+   gameSkipLauncher?: Record<string, boolean>;
    /** Apps that receive the controller as it is, without Aster's pointer and keyboard. */
    appPadControlOff?: Record<string, boolean>;
-+  /** Games hidden in Steam stay hidden in Aster. On unless set to false. */
 +  steamHiddenGames?: boolean;
    gameLaunchOptions?: Record<string, string>;
    /** For a Steam game with more than one way to start: the ways Steam offered last, and the one always used. */
    steamLaunchWays?: Record<string, { options: string[]; always?: string }>;
 diff --git a/src/views/Settings.tsx b/src/views/Settings.tsx
-index ea32b32..5842756 100644
+index 7051c94..fbdd386 100644
 --- a/src/views/Settings.tsx
 +++ b/src/views/Settings.tsx
-@@ -719,6 +719,8 @@ export function Settings({ active }: { active: boolean }) {
+@@ -782,6 +782,8 @@ export function Settings({ active }: { active: boolean }) {
        { kind: "group", label: t("Library management") },
        { kind: "button", id: "rescan", label: t("Refresh library"), run: refreshInstalledLibrary },
        { kind: "button", id: "hidden-games", label: t("Hidden games"), value: String(hidden.length), run: () => setFlow("hiddenGames") },
@@ -426,6 +402,3 @@ index ea32b32..5842756 100644
        { kind: "button", id: "installed-games", label: t("Manage installed games"), value: String(installedCount), run: () => setFlow("installedGames") },
        { kind: "group", label: t("Local games") },
        { kind: "button", id: "add", label: t("Add a game manually"), run: () => setFlow("add") },
--- 
-2.43.0
-

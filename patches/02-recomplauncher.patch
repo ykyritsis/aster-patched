@@ -1,61 +1,19 @@
-From a0707d01568f2ed78d119e89f695f647eb3ce8ac Mon Sep 17 00:00:00 2001
-From: ykyritsis <ykyritsis@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 12:22:07 +1100
-Subject: [PATCH] Add RecompLauncher as a library source
-
-Recomps installed with RecompLauncher join the library with titles, artwork, details, play time and updates, and start with its --play option. Uninstall, update and first setup are left to RecompLauncher's own window.
----
- src-tauri/src/diagnostics.rs            |   2 +-
- src-tauri/src/external_installs.rs      |  17 +
- src-tauri/src/guide.rs                  |  10 +-
- src-tauri/src/launch_clients.rs         |   4 +
- src-tauri/src/launch_curtain.rs         |   7 +-
- src-tauri/src/launcher.rs               |  43 ++-
- src-tauri/src/launcher_updates.rs       |  19 +-
- src-tauri/src/lib.rs                    |   1 +
- src-tauri/src/library/mod.rs            |   3 +
- src-tauri/src/library/recomp.rs         | 489 ++++++++++++++++++++++++
- src-tauri/src/library/watch.rs          |   4 +
- src-tauri/src/metadata_sources.rs       |  19 +
- src-tauri/src/store.rs                  |   4 +-
- src-tauri/src/uninstall.rs              |  16 +-
- src-tauri/src/window_dashboard.rs       |   2 +-
- src/components/Activities.tsx           |  13 +-
- src/components/GameQuickMenu.tsx        |   5 +
- src/components/Glyph.tsx                |   3 +
- src/components/InstalledGamesDialog.tsx |   2 +-
- src/components/SettingsServiceIcons.tsx |   2 +-
- src/mock.ts                             |   2 +-
- src/store.ts                            |   2 +-
- src/storeInstall.ts                     |   2 +
- src/storeUpdates.ts                     |   7 +-
- src/translations.test.mjs               |   1 +
- src/types.ts                            |   2 +-
- src/util.ts                             |   1 +
- src/views/Details.tsx                   |   2 +-
- src/views/Settings.tsx                  |   1 +
- 29 files changed, 660 insertions(+), 25 deletions(-)
- create mode 100644 src-tauri/src/library/recomp.rs
-
 diff --git a/src-tauri/src/diagnostics.rs b/src-tauri/src/diagnostics.rs
 index 7bc6511..9390bb4 100644
 --- a/src-tauri/src/diagnostics.rs
 +++ b/src-tauri/src/diagnostics.rs
-@@ -113,7 +113,7 @@ pub(crate) fn launch_summary(id: &str, launch: &crate::model::Launch) -> String
- 
+@@ -114,5 +114,5 @@ pub(crate) fn launch_summary(id: &str, launch: &crate::model::Launch) -> String
  fn store_game(id: &str) -> Option<(&'static str, Option<u64>)> {
      let (source, key) = id.split_once(':')?;
 -    let source = ["steam", "gog", "epic", "ea", "amazon", "xbox", "ubisoft", "battlenet", "itch", "msstore"]
 +    let source = ["steam", "gog", "epic", "ea", "amazon", "xbox", "ubisoft", "battlenet", "itch", "recomp", "msstore"]
          .into_iter().find(|&item| item == source)?;
      // Steam app IDs are u32, not SteamID64. All exported catalog IDs must
-     // also survive conversion to a JavaScript number without losing digits.
 diff --git a/src-tauri/src/external_installs.rs b/src-tauri/src/external_installs.rs
 index 5cbccd1..e32a6cc 100644
 --- a/src-tauri/src/external_installs.rs
 +++ b/src-tauri/src/external_installs.rs
-@@ -527,9 +527,26 @@ pub async fn open_install_client(app: AppHandle, state: State<'_, AppState>, id:
-         return crate::steam_install::continue_transfer(&id).await;
+@@ -528,7 +528,24 @@ pub async fn open_install_client(app: AppHandle, state: State<'_, AppState>, id:
      }
      if game.source == "ea" { return open_ea_library(app); }
 +    #[cfg(windows)]
@@ -80,30 +38,24 @@ index 5cbccd1..e32a6cc 100644
 +
  #[tauri::command]
  pub fn resume_external_install(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
-     let game = crate::find_game(&state, &id).ok_or("Game not found")?;
 diff --git a/src-tauri/src/guide.rs b/src-tauri/src/guide.rs
-index cae0c66..99e3d8d 100644
+index 576624b..17954a8 100644
 --- a/src-tauri/src/guide.rs
 +++ b/src-tauri/src/guide.rs
-@@ -2824,7 +2824,7 @@ mod native {
-             return Some(if Scope::app_dialog(foreground) { Scope::AppDialog } else { Scope::Browser });
+@@ -2992,5 +2992,5 @@ mod native {
          }
          if crate::launch_curtain::configuration_navigation_window(foreground) {
 -            if !super::gamepad_connected() { return None; }
 +            if !super::gamepad_connected() || takes_pad(foreground) { return None; }
              return Some(Scope::configuration(foreground));
          }
-         if super::gamepad_connected() {
-@@ -2838,6 +2838,7 @@ mod native {
-             // Andrea, 19 Dec: an app whose properties turn off Aster's mouse and keyboard
+@@ -3006,4 +3006,5 @@ mod native {
              // gets the controller as it is.
              if crate::launcher::app_navigation_id(foreground).is_some_and(|id| pad_control_off(app, &id)) { return None; }
 +            if takes_pad(foreground) { return None; }
              if Scope::app_dialog(foreground) { return Some(Scope::AppDialog); }
              return Some(if crate::launcher::browser_navigation_window(foreground) { Scope::Browser } else { Scope::Application });
-         }
-@@ -2851,6 +2852,13 @@ mod native {
-         None
+@@ -3019,4 +3020,11 @@ mod native {
      }
  
 +    /// RecompLauncher reads the controller by itself (library/recomp.rs).
@@ -115,13 +67,11 @@ index cae0c66..99e3d8d 100644
 +
      fn pad_control_off(app: &AppHandle, id: &str) -> bool {
          let state = app.state::<crate::store::AppState>();
-         let user = state.user.lock().unwrap_or_else(|e| e.into_inner());
 diff --git a/src-tauri/src/launch_clients.rs b/src-tauri/src/launch_clients.rs
-index 0adadef..c392ddf 100644
+index 3cc3469..ffa8b0d 100644
 --- a/src-tauri/src/launch_clients.rs
 +++ b/src-tauri/src/launch_clients.rs
-@@ -154,6 +154,10 @@ impl Linked {
-                 linked.images.extend(key(Path::new(path)));
+@@ -157,4 +157,8 @@ impl Linked {
              }
          }
 +        // A recomp that still needs its setup, or has a new option to ask about: RecompLauncher opens its window.
@@ -130,45 +80,40 @@ index 0adadef..c392ddf 100644
 +        }
          let Some(dir) = install else { return linked; };
          let steam_id = match &game.launch {
-             Launch::Uri { uri } => crate::launch_arguments::steam_id(game, uri)
 diff --git a/src-tauri/src/launch_curtain.rs b/src-tauri/src/launch_curtain.rs
-index 04ed882..bef919f 100644
+index 20f62c5..24730f4 100644
 --- a/src-tauri/src/launch_curtain.rs
 +++ b/src-tauri/src/launch_curtain.rs
-@@ -2418,7 +2418,8 @@ fn drawn_configuration(hwnd: HWND, class: &str) -> bool {
-     if !["HwndWrapper[", "Chrome_WidgetWin_", "Qt", "WixStdBA"].iter().any(|prefix| class.starts_with(prefix))
-         && !(crate::launcher::window_title(hwnd).trim().eq_ignore_ascii_case("Rockstar Games Launcher")
-             && exe_of(window_process(hwnd)).is_some_and(|exe| clients::social_club_image(&exe)))
--        && !exe_of(window_process(hwnd)).is_some_and(|exe| ubisoft_ui(&file_name(&exe).to_ascii_lowercase())) {
-+        && !exe_of(window_process(hwnd)).is_some_and(|exe| ubisoft_ui(&file_name(&exe).to_ascii_lowercase())
-+            || crate::library::recomp::is_launcher(&exe)) {
-         return false;
-     }
-     unsafe {
-@@ -2516,7 +2517,7 @@ fn linked_partner_image(exe: &str, linked: bool) -> bool {
-         "eadesktop.exe" | "ealauncher.exe" | "easteamlauncher.exe" | "easteamauthhelper.exe"
+@@ -3171,5 +3171,5 @@ fn linked_partner_image(exe: &str, linked: bool) -> bool {
              | "eaegslauncher.exe" | "link2ea.exe" | "eaconnect_microsoft.exe" | "upc.exe"
              | "uplay.exe" | "ubisoftconnect.exe" | "uplaywebcore.exe" | "battle.net.exe"
 -            | "socialclubhelper.exe" => true,
 +            | "socialclubhelper.exe" | "recomplauncher.exe" => true,
          _ => false,
      }
- }
-@@ -2537,7 +2538,7 @@ fn partner_library(hwnd: HWND) -> bool {
-         !GetWindow(hwnd, GW_OWNER).is_null() || IsHungAppWindow(hwnd) != 0
+@@ -3192,5 +3192,5 @@ fn partner_library(hwnd: HWND) -> bool {
      } { return false; }
      let title = crate::launcher::window_title(hwnd);
 -    matches!(title.trim().to_ascii_lowercase().as_str(), "ea" | "ea app" | "ubisoft connect" | "uplay" | "battle.net")
 +    matches!(title.trim().to_ascii_lowercase().as_str(), "ea" | "ea app" | "ubisoft connect" | "uplay" | "battle.net" | "recomplauncher")
  }
  
- // A Qt game and its dialogs can share a class. A blocking modal belongs to
+diff --git a/src-tauri/src/launch_curtain/client_pages.rs b/src-tauri/src/launch_curtain/client_pages.rs
+index c0a7ca2..cc1810d 100644
+--- a/src-tauri/src/launch_curtain/client_pages.rs
++++ b/src-tauri/src/launch_curtain/client_pages.rs
+@@ -39,5 +39,5 @@ pub(super) fn crash_page(name: &str) -> bool {
+ 
+ /// Programs that draw their pages without any control Windows knows.
+-pub(super) fn draws_its_own(name: &str) -> bool { ubisoft_ui(name) || store_client(name) || crash_page(name) }
++pub(super) fn draws_its_own(name: &str) -> bool { ubisoft_ui(name) || store_client(name) || crash_page(name) || name == "recomplauncher.exe" }
+ 
+ /// `shown`: another page of the same program is already in front of the player, who may have opened this one.
 diff --git a/src-tauri/src/launcher.rs b/src-tauri/src/launcher.rs
-index 6386a56..e32b5aa 100644
+index 905053e..5ffd8ab 100644
 --- a/src-tauri/src/launcher.rs
 +++ b/src-tauri/src/launcher.rs
-@@ -570,6 +570,23 @@ fn owners_of(matched: &[&Target], claimed: Option<&str>, path: Option<&str>) ->
-     owners
+@@ -608,4 +608,21 @@ fn owners_of(matched: &[&Target], claimed: Option<&str>, path: Option<&str>) ->
  }
  
 +/// Several games of one recomp share a folder, which can't tell them apart. The one Aster started keeps the
@@ -190,9 +135,7 @@ index 6386a56..e32b5aa 100644
 +
  /// The processes the tracker last saw for a game, or the one Aster just started for it.
  pub(crate) fn known_pids(id: &str) -> Option<HashSet<u32>> {
-     let seen = PIDS.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
-@@ -1121,7 +1138,8 @@ pub fn launch(app: &AppHandle, game: &Game, curtain_hold_ms: Option<u64>,
-         windows.record_dispatched_process(Some((process.pid, process.created)));
+@@ -1180,5 +1197,6 @@ pub fn launch(app: &AppHandle, game: &Game, curtain_hold_ms: Option<u64>,
      }
      // A website does not create a game session, even if the shell returns a browser process.
 -    let client_process = game.source == "battlenet" || (game.source == "gog" &&
@@ -200,9 +143,7 @@ index 6386a56..e32b5aa 100644
 +    let client_process = matches!(game.source.as_str(), "battlenet" | "recomp") || (game.source == "gog" &&
          matches!(&game.launch, Launch::Exe { path, .. }
              if Path::new(path).file_name().is_some_and(|name| name.eq_ignore_ascii_case("GalaxyClient.exe"))));
-     let pid = if game.site.is_some() || client_process { None } else { pid };
-@@ -2615,7 +2633,10 @@ pub fn spawn_tracker(app: AppHandle) {
-                                 || (launch.pid.is_none() && !launch.checking_emulator_dialog()
+@@ -2688,5 +2706,8 @@ pub fn spawn_tracker(app: AppHandle) {
                                      && matched.iter().any(|t| t.id == launch.id))
                          });
 -                        let owners = owners_of(&matched, requested.map(|launch| launch.id.as_str()), path.as_deref());
@@ -212,17 +153,13 @@ index 6386a56..e32b5aa 100644
 +                        }
                          if let Some(launch) = requested {
                              claims.insert(pid, Claim { name, started_at: p.start_time(), owners: owners.clone(),
-                                 #[cfg(windows)]
-@@ -5124,6 +5145,7 @@ fn install_images(scheme: &str, client: &Path) -> Vec<String> {
-         "goggalaxy" => &["GalaxyClient.exe"],
+@@ -5214,4 +5235,5 @@ fn install_images(scheme: &str, client: &Path) -> Vec<String> {
          "battlenet" => &["Battle.net.exe"],
          "itch" => &["itch.exe"],
 +        "recomp" => &["recomplauncher.exe"],
          "uplay" => &["uplay.exe", "upc.exe", "UbisoftConnect.exe"],
          "origin2" => &["EADesktop.exe", "EALauncher.exe"],
-         _ => return vec![],
-@@ -5150,6 +5172,20 @@ pub(crate) fn open_install_client(app: &AppHandle, scheme: &str, client: &Path,
-     app_return::follow_install(app.clone(), images, dispatch)
+@@ -5240,4 +5262,18 @@ pub(crate) fn open_install_client(app: &AppHandle, scheme: &str, client: &Path,
  }
  
 +/// Opens RecompLauncher on a recomp's page, or on its question about updating or uninstalling it. Its links go on its own
@@ -241,30 +178,24 @@ index 6386a56..e32b5aa 100644
 +
  pub(crate) fn open_store_target(app: &AppHandle, uri: &str) -> Result<(), String> {
      #[cfg(windows)]
-     {
-@@ -5171,6 +5207,7 @@ fn installer_navigation_requires_the_registered_client_and_directory() {
-         ("origin2", "EALauncher.exe", "EADesktop.exe"),
+@@ -5261,4 +5297,5 @@ fn installer_navigation_requires_the_registered_client_and_directory() {
          ("uplay", "UbisoftConnect.exe", "upc.exe"),
          ("itch", "itch.exe", "itch.exe"),
 +        ("recomp", "recomplauncher.exe", "recomplauncher.exe"),
          ("goggalaxy", "GalaxyClient.exe", "GalaxyClient.exe"),
          ("battlenet", "Battle.net.exe", "Battle.net.exe"),
-     ];
-@@ -6147,7 +6184,7 @@ fn opens_maximized(game: &Game) -> bool {
- 
+@@ -6250,5 +6287,5 @@ fn opens_maximized(game: &Game) -> bool {
  #[test]
  fn games_are_never_started_maximized() {
 -    for source in ["steam", "epic", "gog", "xbox", "ea", "ubisoft", "amazon", "itch", "custom", "emulation"] {
 +    for source in ["steam", "epic", "gog", "xbox", "ea", "ubisoft", "amazon", "itch", "recomp", "custom", "emulation"] {
          let game = Game::new(source, "id", "A game", Launch::Exe { path: r"C:\Games\game.exe".into(), args: Vec::new(), cwd: None });
          assert!(!opens_maximized(&game), "{source}");
-         let game = Game::new(source, "id", "A game", Launch::Uri { uri: format!("{source}://launch/id") });
 diff --git a/src-tauri/src/launcher_updates.rs b/src-tauri/src/launcher_updates.rs
 index e784342..4f520b3 100644
 --- a/src-tauri/src/launcher_updates.rs
 +++ b/src-tauri/src/launcher_updates.rs
-@@ -156,19 +156,36 @@ fn ea(games: &[Game]) -> Vec<LauncherUpdate> {
-     }).collect()
+@@ -157,4 +157,19 @@ fn ea(games: &[Game]) -> Vec<LauncherUpdate> {
  }
  
 +// ---- RecompLauncher --------------------------------------------------------------------------------
@@ -284,56 +215,47 @@ index e784342..4f520b3 100644
 +
  // ---- The panel's question -------------------------------------------------------------------------
  
- #[tauri::command]
- pub(crate) async fn launcher_available_updates(app: tauri::AppHandle, sources: Vec<String>) -> Result<Vec<LauncherUpdate>, String> {
+@@ -163,5 +178,5 @@ pub(crate) async fn launcher_available_updates(app: tauri::AppHandle, sources: V
      let games: Vec<Game> = app.state::<AppState>().cache.lock().unwrap().library.iter()
          .filter(|game| game.installed && !game.managed_install && sources.contains(&game.source)
 -            && matches!(game.source.as_str(), "battlenet" | "gog" | "epic" | "ea"))
 +            && matches!(game.source.as_str(), "battlenet" | "gog" | "epic" | "ea" | "recomp"))
          .cloned().collect();
      if games.is_empty() { return Ok(Vec::new()); }
-     let ea_games: Vec<Game> = games.iter().filter(|game| game.source == "ea").cloned().collect();
-     let ea_found = if ea_games.is_empty() { Vec::new() } else {
+@@ -170,4 +185,6 @@ pub(crate) async fn launcher_available_updates(app: tauri::AppHandle, sources: V
          tauri::async_runtime::spawn_blocking(move || ea(&ea_games)).await.unwrap_or_default()
      };
 +    #[cfg(windows)]
 +    let ea_found = [ea_found, recomp(&games).await].concat();
      let Some(http) = http() else { return Ok(ea_found) };
      let others: Vec<Game> = games.iter().filter(|game| matches!(game.source.as_str(), "gog" | "battlenet")).cloned().collect();
-     let (agent, client) = if others.iter().any(|game| game.source == "battlenet") {
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index 5132378..5890386 100644
+index c29c447..d77434f 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -4289,6 +4289,7 @@ pub fn run() {
-             cancel_steam_install,
+@@ -4461,4 +4461,5 @@ pub fn run() {
              cancel_install,
              external_installs::open_install_client,
 +            external_installs::recomp_update,
              external_installs::resume_external_install,
              external_installs::battlenet_update,
-             external_installs::ea_update,
 diff --git a/src-tauri/src/library/mod.rs b/src-tauri/src/library/mod.rs
-index 4b7961a..87ab24b 100644
+index 10df27d..504385b 100644
 --- a/src-tauri/src/library/mod.rs
 +++ b/src-tauri/src/library/mod.rs
-@@ -10,6 +10,8 @@ pub(crate) use amazon_itch::sqlite;
- pub(crate) use amazon_itch::{cave_state, CaveState};
+@@ -11,4 +11,6 @@ pub(crate) use amazon_itch::{cave_state, CaveState};
  #[cfg(windows)]
  mod ea_battlenet;
 +#[cfg(any(windows, test))]
 +pub(crate) mod recomp;
  pub(crate) mod watch;
  pub(crate) mod moving;
- pub(crate) use epic::{installed_versions as epic_installed_versions, launcher_busy as epic_launcher_busy,
-@@ -180,6 +182,7 @@ fn scan_stores(settings: &Settings, steam_profile: Option<u64>, wanted: &(dyn Fn
-                 (s.ea, "ea", ea_battlenet::scan_ea),
+@@ -208,4 +210,5 @@ fn scan_stores(settings: &Settings, steam_profile: Option<u64>, wanted: &(dyn Fn
                  (s.battlenet, "battlenet", ea_battlenet::scan_battlenet),
                  (s.itch, "itch", amazon_itch::scan_itch),
 +                (s.recomp, "recomp", recomp::scan),
              ] {
                  if enabled && wanted(name) { jobs.push((name, scope.spawn(timed(name, scan)))); }
-             }
 diff --git a/src-tauri/src/library/recomp.rs b/src-tauri/src/library/recomp.rs
 new file mode 100644
 index 0000000..a0d2c1e
@@ -830,11 +752,10 @@ index 0000000..a0d2c1e
 +    }
 +}
 diff --git a/src-tauri/src/library/watch.rs b/src-tauri/src/library/watch.rs
-index 74c4676..4510a54 100644
+index 9bd5dcf..f0d680e 100644
 --- a/src-tauri/src/library/watch.rs
 +++ b/src-tauri/src/library/watch.rs
-@@ -205,6 +205,9 @@ mod native {
-         if let Some(roaming) = std::env::var_os("APPDATA") {
+@@ -206,4 +206,7 @@ mod native {
              add(folder_target(Path::new(&roaming).join(r"itch\db")), "itch");
          }
 +        if let Some(folder) = super::super::recomp::data_folder() {
@@ -842,21 +763,17 @@ index 74c4676..4510a54 100644
 +        }
          add(key_target(Hive::Machine, r"SOFTWARE\WOW6432Node\GOG.com\Games", 0), "gog");
          add(key_target(Hive::Machine, r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs", 0), "ubisoft");
-         // EA and Battle.net games are found through their uninstall entries.
-@@ -359,6 +362,7 @@ mod native {
-             "ea" => sources.ea,
+@@ -360,4 +363,5 @@ mod native {
              "battlenet" => sources.battlenet,
              "itch" => sources.itch,
 +            "recomp" => sources.recomp,
              _ => false,
          }
-     }
 diff --git a/src-tauri/src/metadata_sources.rs b/src-tauri/src/metadata_sources.rs
 index 0c3f34e..f3ba753 100644
 --- a/src-tauri/src/metadata_sources.rs
 +++ b/src-tauri/src/metadata_sources.rs
-@@ -704,10 +704,22 @@ async fn native_store_page(game: &Game, language: &str, year: Option<i32>) -> Op
-             let hit = matching_hit(&hits, &game.name, year)?;
+@@ -705,8 +705,20 @@ async fn native_store_page(game: &Game, language: &str, year: Option<i32>) -> Op
              Some(epic_enrich_hit(hit, language).await)
          }
 +        "recomp" => recomp_details(&game.source_id, language == "english").await,
@@ -877,9 +794,7 @@ index 0c3f34e..f3ba753 100644
 +
  /// Why a catalog gave nothing for a store game's page.
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
- pub(crate) enum Miss {
-@@ -925,6 +937,13 @@ where
-         add_steam_videos(&mut page, &steam);
+@@ -926,4 +938,11 @@ where
          recovered["steamMedia"] = json!({ "videos": steam["videos"], "trailer": steam["trailer"] });
      }
 +    // No catalog has it in the player's language: RecompLauncher's English text is better than none.
@@ -891,42 +806,36 @@ index 0c3f34e..f3ba753 100644
 +    }
      // The next game with an empty page can be told from aster.log alone: which catalog said what.
      if empty(page.get("description")) {
-         let (code, why) = details_miss(&misses);
 diff --git a/src-tauri/src/store.rs b/src-tauri/src/store.rs
-index 632b437..18ea80d 100644
+index afbf88b..bcfcc2c 100644
 --- a/src-tauri/src/store.rs
 +++ b/src-tauri/src/store.rs
-@@ -22,12 +22,14 @@ pub struct Sources {
-     pub ea: bool,
+@@ -23,4 +23,6 @@ pub struct Sources {
      pub battlenet: bool,
      pub itch: bool,
 +    /// PC recompilations installed with RecompLauncher.
 +    pub recomp: bool,
  }
  
- impl Default for Sources {
+@@ -28,5 +30,5 @@ impl Default for Sources {
      fn default() -> Self {
          Sources { steam: true, epic: true, gog: true, xbox: true, ubisoft: true,
 -            amazon: true, ea: true, battlenet: true, itch: true }
 +            amazon: true, ea: true, battlenet: true, itch: true, recomp: true }
      }
  }
- 
 diff --git a/src-tauri/src/uninstall.rs b/src-tauri/src/uninstall.rs
 index 2db557b..7e69bb4 100644
 --- a/src-tauri/src/uninstall.rs
 +++ b/src-tauri/src/uninstall.rs
-@@ -334,7 +334,7 @@ pub fn start(app: &AppHandle, game: &Game) -> Result<bool, String> {
-         crate::log::info(&format!("uninstall {}: no uninstaller of its own, the EA app opens", game.id));
+@@ -335,5 +335,5 @@ pub fn start(app: &AppHandle, game: &Game) -> Result<bool, String> {
      }
      by_source(app, game)?;
 -    Ok(matches!(game.source.as_str(), "itch" | "battlenet" | "gog" | "ea" | "ubisoft" | "epic"))
 +    Ok(matches!(game.source.as_str(), "itch" | "battlenet" | "gog" | "ea" | "ubisoft" | "epic" | "recomp"))
  }
  
- fn by_source(app: &AppHandle, game: &Game) -> Result<(), String> {
-@@ -383,6 +383,20 @@ fn by_source(app: &AppHandle, game: &Game) -> Result<(), String> {
-             });
+@@ -384,4 +384,18 @@ fn by_source(app: &AppHandle, game: &Game) -> Result<(), String> {
              Ok(())
          }
 +        // RecompLauncher asks first, and says what happens to the saves; Aster waits for the recomp to leave its library.
@@ -945,34 +854,28 @@ index 2db557b..7e69bb4 100644
 +        }
          #[cfg(windows)]
          "ea" | "ubisoft" => {
-             let source=game.source.clone();
 diff --git a/src-tauri/src/window_dashboard.rs b/src-tauri/src/window_dashboard.rs
-index 539fb70..8c4fbd7 100644
+index 8bdf3db..c9fa5df 100644
 --- a/src-tauri/src/window_dashboard.rs
 +++ b/src-tauri/src/window_dashboard.rs
-@@ -621,7 +621,7 @@ fn store_client_name(name: &str) -> bool {
-     matches!(name.to_ascii_lowercase().as_str(), "steam.exe" | "steamwebhelper.exe" | "epicgameslauncher.exe"
+@@ -622,5 +622,5 @@ fn store_client_name(name: &str) -> bool {
          | "galaxyclient.exe" | "eadesktop.exe" | "ealauncher.exe" | "upc.exe" | "uplay.exe" | "ubisoftconnect.exe"
          | "uplaywebcore.exe" | "battle.net.exe" | "riotclientservices.exe" | "riotclientux.exe" | "amazon games.exe"
 -        | "amazon games ui.exe" | "itch.exe" | "rockstarservice.exe" | "socialclubhelper.exe")
 +        | "amazon games ui.exe" | "itch.exe" | "recomplauncher.exe" | "rockstarservice.exe" | "socialclubhelper.exe")
  }
  
- #[cfg(windows)]
 diff --git a/src/components/Activities.tsx b/src/components/Activities.tsx
-index 57adbda..f304bac 100644
+index d120e9d..24df642 100644
 --- a/src/components/Activities.tsx
 +++ b/src/components/Activities.tsx
-@@ -10,6 +10,7 @@ import { Layer, useInput } from "../input";
- import { sound } from "../sound";
+@@ -11,4 +11,5 @@ import { sound } from "../sound";
  import { gameById, startSteamUpdates, startStoreUpdate, toast, useStore } from "../store";
  import { useStoreUpdates, type StoreUpdate } from "../storeUpdates";
 +import { updateRecomp } from "../storeInstall";
  import { SOURCE_NAME, speedText } from "../util";
  import { ActionConfirmation } from "./ActionConfirmation";
- import { AsterIcon } from "./AsterIcon";
-@@ -114,6 +115,9 @@ const LAUNCHER_HINT: Partial<Record<StoreUpdate["source"], string>> = {
-   ea: "Update it in the EA app",
+@@ -115,4 +116,7 @@ const LAUNCHER_HINT: Partial<Record<StoreUpdate["source"], string>> = {
  };
  
 +/** RecompLauncher asks about each of its updates in its own window: a row to press, never part of «Update all». */
@@ -980,35 +883,27 @@ index 57adbda..f304bac 100644
 +
  function ActivityRowContents({ entry }: { entry: PanelControl }) {
    if (entry.kind === "update-all") return <>
-     <span className="activity-art" aria-hidden="true"><AsterIcon name="libraryRefresh" /></span>
-@@ -132,7 +136,7 @@ function ActivityRowContents({ entry }: { entry: PanelControl }) {
-         <span className="activity-row-detail">{SOURCE_NAME[game.source]}{game.scheduledAt
+@@ -133,5 +137,5 @@ function ActivityRowContents({ entry }: { entry: PanelControl }) {
            ? ` · ${t("Steam scheduled it for {date}", { date: new Intl.DateTimeFormat(language(), { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).format(game.scheduledAt * 1000) })}` : ""}</span>
        </span>
 -      {game.actionable ? <span className="activity-update-action" aria-hidden="true">
 +      {updatable(game) ? <span className="activity-update-action" aria-hidden="true">
          <Glyph b="a" size={.86} />{t("Update")}
        </span> : LAUNCHER_HINT[game.source] ? <span className="activity-speed">{t(LAUNCHER_HINT[game.source]!)}</span> : null}
-     </>;
-@@ -412,6 +416,7 @@ export function Activities({ active }: { active: boolean }) {
-     }
+@@ -431,4 +435,5 @@ export function Activities({ active, center }: {
      if (entry.kind === "update") {
        if (entry.game.actionable) startStoreUpdate(entry.game);
 +      else if (entry.game.source === "recomp") void updateRecomp(entry.game.id).catch((error) => toast(errorText(error), "warn"));
        return "silent" as const;
      }
-     if (entry.row.resume) {
-@@ -452,7 +457,7 @@ export function Activities({ active }: { active: boolean }) {
-   else if (selectedActivity?.action?.kind === "pause") hints.unshift(["x", "Pause"]);
+@@ -472,5 +477,5 @@ export function Activities({ active, center }: {
    if (selectedActivity?.resume) hints.unshift(["a", "Resume"]);
    else if (selectedActivity && !startingUpdate(selected!)) hints.unshift(["a", "Open"]);
 -  else if (selected?.kind === "update" && selected.game.actionable) hints.unshift(["a", "Update"]);
 +  else if (selected?.kind === "update" && updatable(selected.game)) hints.unshift(["a", "Update"]);
    else if (selected?.kind === "update-all") hints.unshift(["a", "Update all"]);
    useHints(hints, inputPriority, opened && active && !confirming);
- 
-@@ -504,8 +509,8 @@ export function Activities({ active }: { active: boolean }) {
-               {entry.kind === "heading" ? <h3>{t(entry.title)}</h3> : <button type="button" data-id={entry.id}
+@@ -524,6 +529,6 @@ export function Activities({ active, center }: {
                  className={`activity-row aster-row${selected?.id === entry.id ? " is-focused" : ""}`}
                  aria-label={entry.kind === "update-all" ? t("Update all") : entry.kind === "activity" ? entry.row.title
 -                  : entry.game.actionable ? t("Update {name}", { name: entry.game.title }) : undefined}
@@ -1017,29 +912,23 @@ index 57adbda..f304bac 100644
 +                aria-disabled={entry.kind === "update" && !updatable(entry.game) || undefined}
                  onFocus={() => setFocused(entry.id)} onClick={() => activate(entry)}>
                  <ActivityRowContents entry={entry} />
-               </button>}
 diff --git a/src/components/GameQuickMenu.tsx b/src/components/GameQuickMenu.tsx
-index b92b9c6..3d80b72 100644
+index c33f362..b833014 100644
 --- a/src/components/GameQuickMenu.tsx
 +++ b/src/components/GameQuickMenu.tsx
-@@ -30,6 +30,7 @@ import { GameMetadataEditor } from "./GameMetadataEditor";
- import { GameWorkspace } from "./GameWorkspace";
+@@ -34,4 +34,5 @@ import { GameWorkspace } from "./GameWorkspace";
  import { useHints } from "./Hints";
  import { useGameLanguages } from "../gameLanguages";
 +import { openInstallClient } from "../storeInstall";
  import { GameLanguageField } from "./GameLanguageField";
  import { ControllerDriverNeeded, GamePadTypeField, type XboxPadType } from "./GamePadTypeField";
- import { controllerDriverReady, type ControllerDriverId } from "../controllerDrivers";
-@@ -154,6 +155,7 @@ const glyph = {
-   properties: <path d="M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-6 1v4" />,
+@@ -178,4 +179,5 @@ const glyph = {
    // Tabler «file-check».
    verify: <path d="M14 3v4a1 1 0 0 0 1 1h4M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2zM9 15l2 2l4 -4" />,
 +  launcher: <path d="M12 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6M11 13l9-9m-5 0h5v5" />,
    rename: <path d="M4 20h4l10-10-4-4L4 16zM13.5 6.5l4 4" />,
    metadata: <path d="M4 5h16M4 10h16M4 15h9M4 20h12" />,
-   association: <path d="m10 13 4-4m-7 7-1.6 1.6a3 3 0 0 1-4.2-4.2L6 8.6a3 3 0 0 1 4.2 0m3.6.8 1.6-1.6a3 3 0 0 1 4.2 4.2l-4.8 4.8a3 3 0 0 1-4.2 0" />,
-@@ -651,6 +653,9 @@ function GameMenuPages({ game, onClose }: { game: Game; onClose: () => void }) {
-     // An emulated game: its game file's folder, under «Fix association» like a PC game's files (Andrea, E8).
+@@ -802,4 +804,7 @@ function GameMenuPages({ game, onClose }: { game: Game; onClose: () => void }) {
      ...(!current.site && (current.installDir || folderAvailable === current.id || isEmulatedGame) ? [{ id: "property-folder", label: t("Browse local files"), icon: glyph.folder,
        run: () => void api.openGameFolder(current.id).catch((error) => toast(errorText(error), "warn")) }] : []),
 +    // A recomp's versions, mods, setup and settings are in RecompLauncher: its page of this game.
@@ -1047,13 +936,11 @@ index b92b9c6..3d80b72 100644
 +      icon: glyph.launcher, run: () => void openInstallClient(current.id).catch((error) => toast(errorText(error), "warn")) }] : []),
      // Steam's «Move install folder», for every store where Aster can move a game safely: a popup
      // with the destinations, then the move runs in the RS menu.
-     ...(movable?.id === current.id && movable.destinations.length && !moving ? [{ id: "property-move", label: t("Move install folder"),
 diff --git a/src/components/Glyph.tsx b/src/components/Glyph.tsx
 index fd9044d..ea621a4 100644
 --- a/src/components/Glyph.tsx
 +++ b/src/components/Glyph.tsx
-@@ -229,6 +229,9 @@ export function SourceIcon({ source }: { source: Source }) {
-       ) : source === "xbox" ? (
+@@ -230,4 +230,7 @@ export function SourceIcon({ source }: { source: Source }) {
          // Not in the icon set, which dropped Microsoft's marks.
          <path d={xboxMark} />
 +      ) : source === "recomp" ? (
@@ -1061,87 +948,73 @@ index fd9044d..ea621a4 100644
 +        <path fillRule="evenodd" d="M8 1.5h2V5h4V1.5h2V5h1.5A1.5 1.5 0 0 1 19 6.5V8h3.5v2H19v4h3.5v2H19v1.5a1.5 1.5 0 0 1-1.5 1.5H16v3.5h-2V19h-4v3.5H8V19H6.5A1.5 1.5 0 0 1 5 17.500V16H1.5v-2H5v-4H1.5V8H5V6.5A1.5 1.5 0 0 1 6.500 5H8zM9.500 8.200v7.600l6.300-3.800z" />
        ) : (
          <path d="M12 2.5l2.6 6.1 6.6.6-5 4.4 1.5 6.5L12 16.7l-5.7 3.4 1.5-6.5-5-4.4 6.6-.6z" />
-       )}
 diff --git a/src/components/InstalledGamesDialog.tsx b/src/components/InstalledGamesDialog.tsx
-index c732e29..9ce80c2 100644
+index 7f9bfa3..3120f89 100644
 --- a/src/components/InstalledGamesDialog.tsx
 +++ b/src/components/InstalledGamesDialog.tsx
-@@ -24,7 +24,7 @@ import "./installed-games-dialog.css";
- 
+@@ -25,5 +25,5 @@ import "./installed-games-dialog.css";
  /** Games Aster can remove: its own installs, and those of stores whose uninstaller it can start
   *  (uninstall.rs). A game added by hand, or one from a launcher Aster can't drive, stays. */
 -const canUninstall = (game: Game) => game.managedInstall || ["steam", "xbox", "gog", "battlenet", "itch", "ea", "ubisoft", "epic"].includes(game.source);
 +const canUninstall = (game: Game) => game.managedInstall || ["steam", "xbox", "gog", "battlenet", "itch", "ea", "ubisoft", "epic", "recomp"].includes(game.source);
  
  /** `C:` for a folder or a drive root. */
- const driveOf = (path?: string | null) => /^[a-z]:/i.test(path ?? "") ? path!.slice(0, 2).toUpperCase() : null;
 diff --git a/src/components/SettingsServiceIcons.tsx b/src/components/SettingsServiceIcons.tsx
 index 7321493..ff0faa3 100644
 --- a/src/components/SettingsServiceIcons.tsx
 +++ b/src/components/SettingsServiceIcons.tsx
-@@ -6,7 +6,7 @@ import type { Source } from "../types";
- import { AsterIcon } from "./AsterIcon";
+@@ -7,5 +7,5 @@ import { AsterIcon } from "./AsterIcon";
  import { SourceIcon } from "./Glyph";
  
 -const stores = new Set<string>(["steam", "xbox", "epic", "gog", "amazon", "ubisoft", "ea", "battlenet", "itch"] satisfies Source[]);
 +const stores = new Set<string>(["steam", "xbox", "epic", "gog", "amazon", "ubisoft", "ea", "battlenet", "itch", "recomp"] satisfies Source[]);
  const media = new Set(["stremio", "spotify", "youtubeMusic", "discord"]);
  const masks: Readonly<Record<string, string>> = {
-   gamepass: gamePass,
 diff --git a/src/mock.ts b/src/mock.ts
-index cfcea8a..f5b5bd4 100644
+index 921d618..499f268 100644
 --- a/src/mock.ts
 +++ b/src/mock.ts
-@@ -255,7 +255,7 @@ const storeList: Game[] = storeSeeds.map(([name, appid, price, discount]) => ({
- }));
+@@ -256,5 +256,5 @@ const storeList: Game[] = storeSeeds.map(([name, appid, price, discount]) => ({
  
  let settings: Settings = {
 -  sources: { steam: true, epic: true, gog: true, xbox: true, ubisoft: true, amazon: true, ea: true, battlenet: true, itch: true },
 +  sources: { steam: true, epic: true, gog: true, xbox: true, ubisoft: true, amazon: true, ea: true, battlenet: true, itch: true, recomp: true },
    steamgriddbKey: "",
    language: "",
-   gamePass: true,
 diff --git a/src/store.ts b/src/store.ts
-index cd9032c..161394a 100644
+index 866f345..a222c22 100644
 --- a/src/store.ts
 +++ b/src/store.ts
-@@ -2086,7 +2086,7 @@ export async function uninstall(game: Game) {
-   uninstallAsked.set(game.id, Date.now());
+@@ -2126,5 +2126,5 @@ export async function uninstall(game: Game) {
    // An EA game has its own uninstaller, which Aster runs; without one the EA app opens instead.
    // A Ubisoft game is removed by Aster itself, whoever installed it.
 -  const inStore = !game.managedInstall && ["itch", "battlenet", "gog"].includes(game.source);
 +  const inStore = !game.managedInstall && ["itch", "battlenet", "gog", "recomp"].includes(game.source);
    const opening = () => toast(t("Opening {store} to uninstall {name}", { store: sourceLabel(game), name: game.name }));
    const activity = game.source === "steam" || game.source === "ea" || game.source === "ubisoft" ? trackActivityTransfer({
-     id: `uninstall:${game.id}`, kind: "uninstall", gameId: game.id, state: "processing",
 diff --git a/src/storeInstall.ts b/src/storeInstall.ts
 index 84791e2..cc1a5e1 100644
 --- a/src/storeInstall.ts
 +++ b/src/storeInstall.ts
-@@ -64,6 +64,8 @@ export function launcherInstallStatus(game: Game, install: InstallProgress) {
- }
+@@ -65,4 +65,6 @@ export function launcherInstallStatus(game: Game, install: InstallProgress) {
  export const resumeExternalInstall = (id: string) => isTauri
    ? invoke<void>("resume_external_install", { id }) : Promise.resolve();
 +/** RecompLauncher opens on its own question about updating this game. */
 +export const updateRecomp = (id: string) => invoke<void>("recomp_update", { id });
  export const openInstallClient = (id: string) => invoke<void>("open_install_client", { id });
  /** Opens Battle.net on the game and follows its update with the Agent's own numbers. */
- export const startBattlenetUpdate = (id: string) => isTauri
 diff --git a/src/storeUpdates.ts b/src/storeUpdates.ts
-index 6808925..81e5d2e 100644
+index c49a077..011bcf0 100644
 --- a/src/storeUpdates.ts
 +++ b/src/storeUpdates.ts
-@@ -4,7 +4,7 @@ import { api, isTauri } from "./api";
- import { useStore } from "./store";
+@@ -6,5 +6,5 @@ import { useStore } from "./store";
  import type { InstallProgress } from "./types";
  
 -export type UpdateSource = "steam" | "epic" | "gog" | "ubisoft" | "amazon" | "xbox" | "battlenet" | "ea";
 +export type UpdateSource = "steam" | "epic" | "gog" | "ubisoft" | "amazon" | "xbox" | "battlenet" | "ea" | "recomp";
  
  export interface StoreUpdate {
-   id: string;
-@@ -53,7 +53,8 @@ export function useStoreUpdates(active = true) {
-   const [launcherUpdates, setLauncherUpdates] = useState<ManagedUpdate[]>([]);
+@@ -62,5 +62,6 @@ export function useStoreUpdateScan(active = true) {
    const battlenetEnabled = useStore(s => s.settings?.sources.battlenet === true);
    const eaEnabled = useStore(s => s.settings?.sources.ea === true);
 -  const launcherSources = ([["battlenet", battlenetEnabled], ["gog", gogEnabled], ["epic", epicEnabled], ["ea", eaEnabled]] as const)
@@ -1149,75 +1022,60 @@ index 6808925..81e5d2e 100644
 +  const launcherSources = ([["battlenet", battlenetEnabled], ["gog", gogEnabled], ["epic", epicEnabled], ["ea", eaEnabled], ["recomp", recompEnabled]] as const)
      .filter(([source, enabled]) => enabled && games.some(game => game.installed && !game.managedInstall && game.source === source))
      .map(([source]) => source).join(",");
- 
-@@ -220,7 +221,7 @@ export function useStoreUpdates(active = true) {
-   const launcher = games.flatMap((game): StoreUpdate[] => {
+@@ -252,5 +253,5 @@ export function useStoreUpdateScan(active = true) {
      const found = availableLauncher.get(game.id);
      const version = found?.version;
 -    if ((game.source !== "battlenet" && game.source !== "epic" && game.source !== "gog" && game.source !== "ea") || !version
 +    if ((game.source !== "battlenet" && game.source !== "epic" && game.source !== "gog" && game.source !== "ea" && game.source !== "recomp") || !version
        || !enabledLaunchers.has(game.source) || game.managedInstall || !game.installed) return [];
      const handedToClient = game.source === "battlenet" || game.source === "ea";
-     return [{ id: game.id, title: game.name, source: game.source, actionable: handedToClient && found?.actionable === true, version,
 diff --git a/src/translations.test.mjs b/src/translations.test.mjs
-index 15a18aa..aa14be3 100644
+index b75b06f..58e6354 100644
 --- a/src/translations.test.mjs
 +++ b/src/translations.test.mjs
-@@ -56,6 +56,7 @@ const invariantKeys = new Map([
-   ["PlayStation Portable", "Sony's original portable PlayStation platform name."],
+@@ -61,4 +61,5 @@ const invariantKeys = new Map([
    ["PlayStation Vita", "Sony's PlayStation Vita platform name."],
    ["ROG", "Republic of Gamers logo in the startup screen picker."],
 +  ["RecompLauncher", "The recomp launcher's brand."],
    ["Saturn", "The short form of Sega Saturn in the emulator picker."],
    ["RetroAchievements", "The achievement service's brand, used as a setup step name."],
-   ["Sega Saturn", "Sega's Saturn platform name."],
 diff --git a/src/types.ts b/src/types.ts
-index 12bb0ac..a4d54ab 100644
+index 8ca24a9..86eedcd 100644
 --- a/src/types.ts
 +++ b/src/types.ts
-@@ -1,4 +1,4 @@
+@@ -1,3 +1,3 @@
 -export type Source = "steam" | "epic" | "gog" | "xbox" | "ubisoft" | "amazon" | "ea" | "battlenet" | "itch" | "custom";
 +export type Source = "steam" | "epic" | "gog" | "xbox" | "ubisoft" | "amazon" | "ea" | "battlenet" | "itch" | "recomp" | "custom";
  
  export interface Art {
-   cover: string[];
 diff --git a/src/util.ts b/src/util.ts
 index f2d7967..f8714d4 100644
 --- a/src/util.ts
 +++ b/src/util.ts
-@@ -14,6 +14,7 @@ export const SOURCE_NAME: Record<Source, string> = {
-   ea: "EA app",
+@@ -15,4 +15,5 @@ export const SOURCE_NAME: Record<Source, string> = {
    battlenet: "Battle.net",
    itch: "itch.io",
 +  recomp: "RecompLauncher",
    custom: "Local games",
  };
- 
 diff --git a/src/views/Details.tsx b/src/views/Details.tsx
-index 5f8a3a3..2035681 100644
+index 2c43ad8..74c7ecc 100644
 --- a/src/views/Details.tsx
 +++ b/src/views/Details.tsx
-@@ -624,7 +624,7 @@ export function Details() {
-       },
+@@ -636,5 +636,5 @@ export function Details() {
      });
    }
 -  if (game?.installed && !move && !(game.source === "steam" && install) && (game.managedInstall || game.source === "xbox" || game.source === "steam" || ["itch", "battlenet", "gog", "ea", "ubisoft"].includes(game.source)) && !running.some((r) => r.id === game.id)) {
 +  if (game?.installed && !move && !(game.source === "steam" && install) && (game.managedInstall || game.source === "xbox" || game.source === "steam" || ["itch", "battlenet", "gog", "ea", "ubisoft", "recomp"].includes(game.source)) && !running.some((r) => r.id === game.id)) {
      actions.push({
        id: "uninstall",
-       label: uninstalling ? t("Uninstalling…") : armed ? t("Press {button} again", { button: faceLabel("a") }) : t("Uninstall"),
 diff --git a/src/views/Settings.tsx b/src/views/Settings.tsx
-index ea32b32..d887149 100644
+index fbdd386..60cee36 100644
 --- a/src/views/Settings.tsx
 +++ b/src/views/Settings.tsx
-@@ -196,6 +196,7 @@ type Zone = "categories" | "rows";
- const SOURCES: [Exclude<Source, "custom">, string][] = [
+@@ -203,4 +203,5 @@ const SOURCES: [Exclude<Source, "custom">, string][] = [
    ["steam", "Steam"], ["epic", "Epic Games"], ["gog", "GOG"], ["xbox", "Xbox"], ["ubisoft", "Ubisoft Connect"],
    ["amazon", "Amazon Games"], ["ea", "EA app"], ["battlenet", "Battle.net"],
 +  ["recomp", "RecompLauncher"],
  ];
  const MODES = [
-   ["desktop", "Desktop Mode", "Windows starts at the desktop and Aster opens by itself when Windows starts."],
--- 
-2.43.0
-

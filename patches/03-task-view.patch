@@ -1,19 +1,8 @@
-From 17d957c80f574bb2bb2d5bb445a8de84a615284c Mon Sep 17 00:00:00 2001
-From: ykyritsis <ykyritsis@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 12:22:45 +1100
-Subject: [PATCH] Close Windows' Task View when Home is held
-
-Current Windows opens Task View on the same long press whenever Explorer runs, over Aster's window manager. It is closed first, then the window manager opens.
----
- src-tauri/src/guide.rs | 92 +++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 86 insertions(+), 6 deletions(-)
-
 diff --git a/src-tauri/src/guide.rs b/src-tauri/src/guide.rs
-index cae0c66..bdeadb1 100644
+index 17954a8..ec36579 100644
 --- a/src-tauri/src/guide.rs
 +++ b/src-tauri/src/guide.rs
-@@ -1791,12 +1791,25 @@ mod native {
-                     crate::home_timing::mark(if long { "pad-home-held" } else { "pad-home-released" });
+@@ -1950,10 +1950,23 @@ mod native {
                      let origin = home_origin.take();
                      let close = if long { None } else { panel_press.take() };
 -                    let _ = app.run_on_main_thread(move || {
@@ -43,13 +32,11 @@ index cae0c66..bdeadb1 100644
 +                    } else { present(); }
                      foreground = GetForegroundWindow();
                  }
-                 if panel_press.is_some() && guide_gesture.held(now).is_none() {
-@@ -3414,6 +3427,73 @@ mod native {
-         crate::log::info(&format!("Home Steam activation before panel return: restored={restored}"));
+@@ -3601,4 +3614,71 @@ mod native {
      }
  
 +    /// Windows opens its own Task View on the same long press, whenever Explorer is running: always in Desktop
-+    /// Mode, and in Gaming Mode with the temporary Explorer of a Store game or of a ROG Ally button. It came up
++    /// Mode, and in Gaming Mode with the temporary Explorer of a Store game. It came up
 +    /// over Aster's window manager and closed it. Windows has no setting for it, so Task View is closed first
 +    /// and Aster opens after it. A Windows without this long press shows none: after a few misses Aster no
 +    /// longer waits for it, and only keeps an eye out for a while.
@@ -117,7 +104,3 @@ index cae0c66..bdeadb1 100644
 +
      // Steam also receives the physical button. A passive Steam window may activate
      // between button down and button up, or just after the panel becomes visible.
-     fn show_pad_home(app: &AppHandle, dashboard: bool, origin: Option<HomeOrigin>) {
--- 
-2.43.0
-

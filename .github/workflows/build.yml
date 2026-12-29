@@ -1,0 +1,61 @@
+name: Build Windows
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  importer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.4'
+          cache-dependency-path: hydra/bridge/go.sum
+      - run: go test ./...
+        working-directory: hydra/bridge
+      - run: go build -trimpath -buildvcs=false -o ../AsterHydra.exe .
+        working-directory: hydra/bridge
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AsterHydra-x64
+          path: hydra/
+          if-no-files-found: error
+  launcher:
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '2'
+      TAURI_CONFIG: '{"bundle":{"resources":[]}}'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: collection
+      - uses: actions/checkout@v4
+        with:
+          repository: LoZazaMastro/Aster
+          ref: a25a29ad6805d742bb5235651ebdebfc8dd390c8
+          persist-credentials: false
+          path: upstream
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: git apply --check ../collection/patches/all-in-one.patch
+        working-directory: upstream
+      - run: git apply ../collection/patches/all-in-one.patch
+        working-directory: upstream
+      - run: npm ci
+        working-directory: upstream
+      - run: npm run build
+        working-directory: upstream
+      - run: cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
+        working-directory: upstream
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aster-patched-1.3.5
+          path: upstream/src-tauri/target/release/aster.exe
+          if-no-files-found: error

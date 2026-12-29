@@ -1,0 +1,37 @@
+--- a/crates/hydra-gpui/src/services/achievements.rs
++++ b/crates/hydra-gpui/src/services/achievements.rs
+@@ -318,6 +318,34 @@
+             api, db, memory, shop, object_id, false,
+         ),
+     }?;
++    // Local, per-account export for the Aster importer. Never export login data.
++    if !identity.0.is_empty() && cache_identity(db) == identity && key.len() <= 100
++        && !result.achievements.is_empty()
++    {
++        if let Some(root) = db.path().parent() {
++            let folder = root.join("AsterAchievements");
++            let name: String = key.bytes().map(|b| format!("{b:02x}")).collect();
++            let list: Vec<Value> = result.achievements.iter().map(|a| {
++                let secret = a.hidden && !a.unlocked;
++                let title = if secret { "Hidden achievement" } else if a.display_name.is_empty() {
++                    a.name.as_str()
++                } else { a.display_name.as_str() };
++                serde_json::json!({
++                    "name": title, "description": if secret { "" } else { a.description.as_str() },
++                    "secret": secret, "unlocked": a.unlocked,
++                    "unlockedAt": a.unlock_time.filter(|t| *t > 0).map(|t| t / 1000)
++                })
++            }).collect();
++            let export = serde_json::json!({"user": &identity.0, "list": list});
++            if std::fs::create_dir_all(&folder).is_ok() {
++                let path = folder.join(format!("{name}.json"));
++                let temp = folder.join(format!("{name}.tmp"));
++                if std::fs::write(&temp, export.to_string()).is_ok() {
++                    let _ = std::fs::rename(temp, path);
++                }
++            }
++        }
++    }
+     let mut cache = UNLOCKED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+     if let Some(revision) = result.revision
+         && cache_identity(db) == identity
