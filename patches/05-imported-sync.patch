@@ -1,0 +1,244 @@
+diff --git a/src-tauri/src/library/watch.rs b/src-tauri/src/library/watch.rs
+index 8765c09..6975235 100644
+--- a/src-tauri/src/library/watch.rs
++++ b/src-tauri/src/library/watch.rs
+@@ -180,10 +180,72 @@ mod native {
+         }
+     }
+ 
++    // Watch the data directories only. Never recursively watch a missing folder's
++    // parent, a whole drive, or a network share from launcher settings.
++    fn imported(app: &AppHandle) -> Vec<(&'static str, PathBuf, bool)> {
++        let state = app.state::<AppState>();
++        let settings = state.user.lock().unwrap_or_else(|e| e.into_inner()).settings.sources.clone();
++        let mut dirs = Vec::new();
++        let mut add = |name: &'static str, path: PathBuf, subtree: bool| {
++            if enabled(&settings, name) && path.is_absolute() && path.parent().is_some()
++                && !path.to_string_lossy().starts_with(r"\\") && !path.to_string_lossy().starts_with("//")
++                && path.is_dir() {
++                dirs.push((name, path, subtree));
++            }
++        };
++        if let Some(root) = super::super::recomp::data_folder() {
++            add("recomp", root.clone(), false);
++            add("recomp", root.join("achievements"), true);
++        }
++        if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
++            let hydra = std::env::var_os("HYDRA_USER_DATA").filter(|p| !p.is_empty())
++                .map(PathBuf::from).unwrap_or_else(|| roaming.join("hydralauncher-native"));
++            if enabled(&settings, "hydra") && hydra.is_absolute() && !hydra.to_string_lossy().starts_with(r"\\") && !hydra.to_string_lossy().starts_with("//")
++                && hydra.join("hydra-db").is_dir() {
++                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
++                    add("hydra", PathBuf::from(local).join("hydra-neo/achievement-hook"), true);
++                }
++                add("hydra", hydra.join("hydra-db"), false);
++                add("hydra", hydra.join("AsterAchievements"), false);
++                for folder in ["Goldberg SteamEmu Saves", "GSE Saves"] { add("hydra", roaming.join(folder), true); }
++            }
++            if enabled(&settings, "kryoto") && roaming.join("to.kryo.desktop/library.json").is_file() {
++                for folder in ["Goldberg SteamEmu Saves", "GSE Saves"] { add("kryoto", roaming.join(folder), true); }
++            }
++            let kryoto = roaming.join("to.kryo.desktop");
++            let ascendara = roaming.join("ascendara");
++            add("kryoto", kryoto.clone(), false);
++            add("kryoto", kryoto.join("achievements"), false);
++            add("ascendara", ascendara.clone(), false);
++            let config = |path: PathBuf| -> Option<serde_json::Value> {
++                let file = std::fs::File::open(path).ok()?;
++                if file.metadata().ok()?.len() > 4 << 20 { return None; }
++                serde_json::from_reader(std::io::BufReader::new(file)).ok()
++            };
++            if enabled(&settings, "kryoto") {
++                if let Some(cfg) = config(kryoto.join("settings.json")) {
++                    if cfg["achievementsMode"] == "local" {
++                        if let Some(dir) = cfg["savesLocalDir"].as_str() { add("kryoto", dir.into(), false); }
++                    }
++                }
++            }
++            if enabled(&settings, "ascendara") {
++                if let Some(cfg) = config(ascendara.join("ascendarasettings.json")) {
++                    for dir in std::iter::once(&cfg["downloadDirectory"])
++                        .chain(cfg["additionalDirectories"].as_array().into_iter().flatten())
++                        .filter_map(serde_json::Value::as_str).take(24) {
++                        add("ascendara", dir.into(), true);
++                    }
++                }
++            }
++        }
++        dirs
++    }
++
+     /// What each store reads in library::scan_all, and which stores to rescan when it changes.
+     /// Xbox isn't here: its games come from the package list and a PowerShell query, which a
+     /// full rescan still covers.
+-    fn wanted() -> Vec<(Target, Vec<&'static str>)> {
++    fn wanted(app: &AppHandle) -> Vec<(Target, Vec<&'static str>)> {
+         let mut out: Vec<(Target, Vec<&'static str>)> = Vec::new();
+         let mut add = |target: Option<Target>, store: &'static str| {
+             let Some(target) = target else { return };
+@@ -205,9 +267,6 @@ mod native {
+         if let Some(roaming) = std::env::var_os("APPDATA") {
+             add(folder_target(Path::new(&roaming).join(r"itch\db")), "itch");
+         }
+-        if let Some(folder) = super::super::recomp::data_folder() {
+-            add(folder_target(folder), "recomp");
+-        }
+         add(key_target(Hive::Machine, r"SOFTWARE\WOW6432Node\GOG.com\Games", 0), "gog");
+         add(key_target(Hive::Machine, r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs", 0), "ubisoft");
+         // EA and Battle.net games are found through their uninstall entries.
+@@ -216,6 +275,9 @@ mod native {
+             add(target.clone(), "ea");
+             add(target, "battlenet");
+         }
++        for (name, folder, subtree) in imported(app) {
++            add(Some(Target { place: Place::Folder(folder), subtree, filter: FILE_CHANGES }), name);
++        }
+         out
+     }
+ 
+@@ -282,8 +344,8 @@ mod native {
+ 
+     /// Keeps the watches that are still wanted, so nothing written meanwhile is missed, and
+     /// opens the new ones (another Steam library, a store installed since).
+-    fn rebuild(sources: &mut Vec<Source>) {
+-        let wanted = wanted();
++    fn rebuild(app: &AppHandle, sources: &mut Vec<Source>) {
++        let wanted = wanted(app);
+         sources.retain(|source| wanted.iter().any(|(target, _)| *target == source.target));
+         for (target, stores) in wanted {
+             if let Some(source) = sources.iter_mut().find(|source| source.target == target) {
+@@ -325,11 +387,18 @@ mod native {
+ 
+     fn run(app: AppHandle) {
+         let mut sources = Vec::new();
+-        rebuild(&mut sources);
++        rebuild(&app, &mut sources);
+         crate::log::info(&format!("library watch: {} folders and keys", sources.len()));
+         let mut pending = Debounce::new(QUIET, LIMIT);
++        // Recover from missed Windows events, new folders, locked files and the
++        // handle limit. Only the enabled imported sources participate in this timer.
++        let interval = Duration::from_secs(90);
++        let mut check = Instant::now() + interval;
+         loop {
+-            let fired = wait(&sources, pending.wait(Instant::now()));
++            let now = Instant::now();
++            let remaining = check.saturating_duration_since(now);
++            let timeout = pending.wait(now).unwrap_or(remaining).min(remaining);
++            let fired = wait(&sources, Some(timeout));
+             let now = Instant::now();
+             let mut broken = Vec::new();
+             for index in fired {
+@@ -340,14 +409,20 @@ mod native {
+             for index in broken.iter().rev() {
+                 sources.remove(*index);
+             }
++            if now >= check {
++                check = now + interval;
++                let names: std::collections::BTreeSet<_> = imported(&app).into_iter().map(|(name, _, _)| name).collect();
++                for name in names { pending.note(&[name], now); }
++                rebuild(&app, &mut sources);
++            }
+             let stores = pending.take(Instant::now());
+             if !stores.is_empty() {
+                 if !refresh(&app, &stores) {
+                     pending.note(&stores, Instant::now());
+                 }
+-                rebuild(&mut sources);
++                rebuild(&app, &mut sources);
+             } else if !broken.is_empty() || sources.is_empty() {
+-                rebuild(&mut sources);
++                rebuild(&app, &mut sources);
+             }
+         }
+     }
+@@ -362,6 +437,9 @@ mod native {
+             "ea" => sources.ea,
+             "battlenet" => sources.battlenet,
+             "itch" => sources.itch,
++            "hydra" => sources.hydra && crate::library::selected("hydra"),
++            "kryoto" => sources.kryoto && crate::library::selected("kryoto"),
++            "ascendara" => sources.ascendara && crate::library::selected("ascendara"),
+             "recomp" => sources.recomp && crate::library::selected("recomp"),
+             _ => false,
+         }
+@@ -409,7 +487,7 @@ mod native {
+         let changed = {
+             let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+             let mut user = state.user.lock().unwrap_or_else(|e| e.into_inner());
+-            if full_scan_epoch() != Some(epoch) { return false; }
++            if full_scan_epoch() != Some(epoch) || stores.iter().any(|s| !enabled(&user.settings.sources, s)) { return false; }
+             if stores.contains(&"steam") && user.settings.sources.steam
+                 && (user.accounts.steam_signed_in || user.accounts.steam_account_id.is_some()) {
+                 // Owned games that aren't installed come from the last account list.
+@@ -512,6 +590,20 @@ mod tests {
+         assert!(!merge_stores(&mut library, &["epic"], Vec::new()));
+     }
+ 
++    #[test]
++    fn imported_unlock_and_new_game_leave_other_stores_alone() {
++        let mut library = vec![game("hydra", "one", "One"), game("steam", "two", "Two")];
++        let mut updated = library[0].clone();
++        let mut progress = crate::model::Achievements::default();
++        progress.count(1, 3);
++        updated.achievements = Some(progress);
++        assert!(merge_stores(&mut library, &["hydra"], vec![updated.clone()]));
++        assert!(!merge_stores(&mut library, &["hydra"], vec![updated.clone()]));
++        assert!(merge_stores(&mut library, &["hydra"], vec![updated, game("hydra", "three", "Three")]));
++        assert_eq!(library.len(), 3);
++        assert!(library.iter().any(|g| g.source == "steam"));
++    }
++
+     #[test]
+     fn merge_drops_duplicates_from_the_fresh_scan() {
+         let mut library = Vec::new();
+diff --git a/src/components/ControlCenterSession.tsx b/src/components/ControlCenterSession.tsx
+index 53f46d6..07f467e 100644
+--- a/src/components/ControlCenterSession.tsx
++++ b/src/components/ControlCenterSession.tsx
+@@ -105,7 +105,9 @@ function useSessionAchievements(game: Game, requested = false) {
+     const timer = window.setInterval(refresh, expiry);
+     return () => { active = false; window.clearInterval(timer); };
+   }, [canLoad, credentials, game.id, game.source, cacheKey, allowPublicCatalog, revision, session]);
+-  const visible = state.session === session && canLoad ? state.result : emptyAchievements;
++  const visible: AchievementRead = canLoad && game.launcherAchievements?.length
++    ? { list: game.launcherAchievements, error: null, catalogOnly: false }
++    : state.session === session && canLoad ? state.result : emptyAchievements;
+   return { ...visible, supported, refresh: () => {
+     if (game.source === "steam" && session !== steamAchievementSession()) return;
+     // The list on screen stays while it is read again.
+diff --git a/src/types.ts b/src/types.ts
+index 7a1ef4b..ba47693 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -58,6 +58,7 @@ export interface Game {
+   installed: boolean;
+   managedInstall?: boolean;
+   achievements?: Achievements | null;
++  launcherAchievements?: Achievement[];
+   emulatorAchievements?: "rpcs3" | "shadps4" | "vita3k" | "xenia";
+   emulationPlatform?: string | null;
+   emulationProfileId?: string | null;
+diff --git a/src/views/Details.tsx b/src/views/Details.tsx
+index 32ad88c..c0ffb1d 100644
+--- a/src/views/Details.tsx
++++ b/src/views/Details.tsx
+@@ -502,7 +502,9 @@ export function Details() {
+     steamSession: typeof steamSession;
+     value: AchievementRead;
+   } | null>(null);
+-  const achRead = achievementResult?.id === detailsId && achievementResult.revision === associationRevision
++  const achRead: AchievementRead | null = game?.launcherAchievements?.length
++    ? { list: game.launcherAchievements, error: null, catalogOnly: false }
++    : achievementResult?.id === detailsId && achievementResult.revision === associationRevision
+     && achievementResult.steamSession === steamSession ? achievementResult.value : null;
+   const [armed, setArmed] = useState(false);
+   const [paused, setPaused] = useState(false);
+@@ -571,7 +573,7 @@ export function Details() {
+ 
+   const allowPublicCatalog = game?.source === "epic";
+   useEffect(() => {
+-    if (!detailsId || !game || !canLoadAchievements) return;
++    if (!detailsId || !game || !canLoadAchievements || game.launcherAchievements?.length) return;
+     if (steamSession !== undefined && steamSession !== steamAchievementSession()) return;
+     let live = true;
+     markAchievementsAsked(detailsId, steamSession);

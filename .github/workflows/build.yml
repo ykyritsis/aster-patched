@@ -1,9 +1,6 @@
 name: Build Windows
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['patches/**', 'hydra/bridge/**', 'installer/**', '.github/workflows/build.yml']
 permissions:
   contents: read
 jobs:
@@ -43,11 +40,13 @@ jobs:
         working-directory: upstream
       - run: git apply ../collection/patches/04-achievements-and-selection.patch
         working-directory: upstream
+      - run: git apply ../collection/patches/05-imported-sync.patch
+        working-directory: upstream
       - uses: actions/cache@v4
         id: binary
         with:
           path: upstream/src-tauri/target/release/aster.exe
-          key: windows-x64-a25a29ad-v1-${{ hashFiles('collection/patches/all-in-one.patch', 'collection/patches/04-achievements-and-selection.patch') }}
+          key: windows-x64-a25a29ad-v1-${{ hashFiles('collection/patches/all-in-one.patch', 'collection/patches/04-achievements-and-selection.patch', 'collection/patches/05-imported-sync.patch') }}
       - if: steps.binary.outputs.cache-hit != 'true'
         run: npm ci
         working-directory: upstream

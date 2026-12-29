@@ -92,3 +92,18 @@ func TestAchievementSources(t *testing.T) {
 		t.Fatal(row)
 	}
 }
+
+func TestUnfinishedLibraryWrites(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, filepath.Join(root, "library.json"), nil)
+	if _, err := kryoto(root); err == nil {
+		t.Fatal("null library must not clear the cache")
+	}
+	fixture(t, filepath.Join(root, "ascendarasettings.json"), map[string]string{"downloadDirectory": root})
+	if err := os.WriteFile(filepath.Join(root, "games.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ascendara(root); err == nil {
+		t.Fatal("truncated library must not clear the cache")
+	}
+}

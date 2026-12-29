@@ -15,8 +15,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/syndtr/goleveldb/leveldb"
-	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
@@ -41,9 +39,9 @@ func readGames(dir string) ([]game, int, error) {
 			return nil, 0, fmt.Errorf("missing %s in %s. Open Hydra Neo once and exit it completely", name, dir)
 		}
 	}
-	db, err := leveldb.OpenFile(dir, &opt.Options{ReadOnly: true, ErrorIfMissing: true, Strict: opt.StrictAll})
+	db, err := openLibrary(dir)
 	if err != nil {
-		return nil, 0, fmt.Errorf("cannot read Hydra. Exit it from the tray first. %w", err)
+		return nil, 0, err
 	}
 	defer db.Close()
 	it := db.NewIterator(util.BytesPrefix([]byte("!games!")), nil)

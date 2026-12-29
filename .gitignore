@@ -2,3 +2,5 @@ aster.exe
 AsterHydra.exe
 *.bak
 user.json
+
+/local-build/

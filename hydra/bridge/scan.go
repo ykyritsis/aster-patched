@@ -161,6 +161,9 @@ func kryoto(dir string) ([]entry, error) {
 	if err := readJSON(filepath.Join(dir, "library.json"), &games); err != nil {
 		return nil, err
 	}
+	if games == nil {
+		return nil, fmt.Errorf("Kryoto library is incomplete")
+	}
 	var cfg struct{ AchievementsMode, SavesLocalDir string }
 	_ = readJSON(filepath.Join(dir, "settings.json"), &cfg)
 	var saved map[string]savedGame
@@ -317,7 +320,13 @@ func ascendara(dir string) ([]entry, error) {
 			}
 			folder := filepath.Join(root, f.Name())
 			var g ascGame
-			if readJSON(filepath.Join(folder, f.Name()+".ascendara.json"), &g) != nil || g.Deleted {
+			if err := readJSON(filepath.Join(folder, f.Name()+".ascendara.json"), &g); err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, err
+			}
+			if g.Deleted {
 				continue
 			}
 			r := ascRow(g, folder, false)
@@ -332,7 +341,10 @@ func ascendara(dir string) ([]entry, error) {
 		}
 	}
 	var custom struct{ Games []ascGame }
-	if local(cfg.DownloadDirectory) && readJSON(filepath.Join(cfg.DownloadDirectory, "games.json"), &custom) == nil {
+	if local(cfg.DownloadDirectory) {
+		if err := readJSON(filepath.Join(cfg.DownloadDirectory, "games.json"), &custom); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
 		for _, g := range custom.Games {
 			if !g.Deleted && local(g.Executable) && !seen[normalize(g.Executable)] {
 				out = append(out, ascRow(g, filepath.Dir(g.Executable), true))

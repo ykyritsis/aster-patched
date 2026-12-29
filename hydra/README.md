@@ -6,7 +6,7 @@ The original standalone importer is still available by opening the helper withou
 
 ## Optional named achievements
 
-Hydra keeps achievement definitions and individual unlocks in memory. To export those, build a separate copy of [Hydra at a8a6676](https://github.com/hydralauncher/hydra/tree/a8a66769c04146477cacfb06bc83c79cb8e47403) with the patch below. Follow [Hydra’s development instructions](https://github.com/hydralauncher/hydra/blob/a8a66769c04146477cacfb06bc83c79cb8e47403/docs/development.md).
+When local Steam definitions and matching saves are unavailable, Hydra may keep the complete list only in memory. To export those, build a separate copy of [Hydra at a8a6676](https://github.com/hydralauncher/hydra/tree/a8a66769c04146477cacfb06bc83c79cb8e47403) with the patch below. Follow [Hydra’s development instructions](https://github.com/hydralauncher/hydra/blob/a8a66769c04146477cacfb06bc83c79cb8e47403/docs/development.md).
 
 ```powershell
 git clone https://github.com/hydralauncher/hydra.git
@@ -16,5 +16,5 @@ git apply --check ../aster-patched/hydra/export-achievements.patch
 git apply ../aster-patched/hydra/export-achievements.patch
 ```
 
-Sign in and open a game’s achievements in that build. On a fresh successful list load it writes local JSON under the Hydra profile’s AsterAchievements folder. The export includes your Hydra user ID, achievement names, descriptions, unlock states and timestamps. Locked secrets stay masked. Close Hydra and refresh the library in patched Aster. Only lists matching the current account are read. A list with fewer achievements or unlocks than the stored counts falls back to the summary. There is no background refresh. Remove local exports if you no longer want them, and refresh. Refresh the library after switching accounts.
+Sign in and open a game’s achievements in that build. On a fresh successful list load it writes local JSON under the Hydra profile’s AsterAchievements folder. The export includes your Hydra user ID, achievement names, descriptions, unlock states and timestamps. Locked secrets stay masked. The sync patch watches the export folder. Only lists matching the current account are read. A list with fewer achievements or unlocks than the stored counts falls back to the summary. Aster cannot force Hydra to generate a new export. Remove local exports if you no longer want them, and refresh. Refresh the library after switching accounts.
 
