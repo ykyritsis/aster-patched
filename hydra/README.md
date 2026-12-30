@@ -1,6 +1,6 @@
-# Hydra downloads
+# Launcher downloads
 
-The [Aster 1.4.0 patch](../patches/07-hydra-install.patch) uses Aster’s own library and LevelDB reader. The bundled AsterHydra helper reads matched download indexes and handles transfers on demand. It exits after each operation. [Supported files and installation](../docs/guide.md#hydra-downloads).
+The [Aster 1.4.0 patch](../patches/07-hydra-install.patch) uses Aster’s own library and LevelDB reader. The bundled AsterHydra helper reads Hydra indexes, Ascendara cached links and Kryoto download history for enabled integrations and handles transfers on demand. It exits after each operation. [Supported files and installation](../docs/guide.md#hydra-downloads).
 
 ## Optional named achievements
 

@@ -88,7 +88,7 @@ func transfer(ctx context.Context, c *http.Client, j *job, link string, report n
 	}
 	defer res.Body.Close()
 	if strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/") {
-		return errors.New("This host returned a web page. Choose a direct file or use Hydra.")
+		return errors.New("This host returned a web page. Choose a direct file or use the original launcher.")
 	}
 	if res.ContentLength > maxDownload {
 		return errors.New("File exceeds 256 GiB")
@@ -168,7 +168,7 @@ func (r cancelReader) Read(p []byte) (int, error) {
 func unpack(ctx context.Context, path, folder string, report notify) error {
 	z, e := zip.OpenReader(path)
 	if e != nil {
-		return errors.New("Expected a ZIP game or Windows installer. This link may require Hydra.")
+		return errors.New("Expected a ZIP game or Windows installer. This link may require the original launcher.")
 	}
 	defer z.Close()
 	if len(z.File) == 0 || len(z.File) > 200000 {

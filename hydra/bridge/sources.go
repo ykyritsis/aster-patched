@@ -24,7 +24,7 @@ type release struct {
 }
 type option struct {
 	Key, Title, Source, Size, Date, Host, Reason string
-	uri                                          string
+	uri, digest                                  string
 }
 type catalog struct {
 	Options         []option
@@ -42,12 +42,12 @@ func resolveLink(u *url.URL) (string, string) {
 			return "https://pixeldrain.com/api/file/" + m[1] + "?download", ""
 		}
 		if !strings.HasPrefix(u.Path, "/api/file/") {
-			return "", "Requires Hydra"
+			return "", "Requires launcher"
 		}
 	}
 	switch strings.ToLower(strings.TrimPrefix(host, "www.")) {
 	case "gofile.io", "datanodes.to", "mediafire.com", "fuckingfast.co", "fuckingfast.net", "vikingfile.com", "vik1ngfile.site", "rootz.so", "filekeeper.net", "1fichier.com":
-		return "", "Host requires Hydra"
+		return "", "Host requires launcher"
 	}
 	switch strings.ToLower(filepath.Ext(u.Path)) {
 	case ".rar", ".7z", ".torrent", ".iso", ".001", ".tar", ".gz":
@@ -59,10 +59,14 @@ func resolveLink(u *url.URL) (string, string) {
 var indexName = regexp.MustCompile("[^A-Za-z0-9]")
 
 func sourceOptions(id string, q request) (catalog, error) {
+	if q.Direct != "" || q.Provider == "ascendara" || q.Provider == "kryoto" {
+		return cachedOptions(id, q)
+	}
 	result := catalog{Options: []option{}}
 	root, key := q.Root, q.GameKey
 	if !local(root) || key == "" {
-		return result, errors.New("Hydra source information unavailable")
+		result.Failed++
+		return result, nil
 	}
 	for _, sid := range q.Sources {
 		if sid == "" || len(sid) > 240 {
@@ -88,7 +92,7 @@ func sourceOptions(id string, q request) (catalog, error) {
 				case strings.HasPrefix(link, "magnet:"):
 					o.Reason = "Torrent · use Hydra"
 				case err != nil || !allowedURL(u):
-					o.Reason = "Requires Hydra"
+					o.Reason = "Requires launcher"
 				case len(r.URIGroups) > 0:
 					o.Reason = "Grouped download · use Hydra"
 				default:

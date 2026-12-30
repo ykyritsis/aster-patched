@@ -23,7 +23,7 @@ if ($body.Contains('GetFolderPath') -or !$body.Contains('$env:TEST_ASTER_PARENT'
 $env:TEST_ASTER_PARENT=$work
 [IO.File]::WriteAllText($bat,$body,[Text.Encoding]::ASCII)
 function Invoke-Check($name,$answer,$success) {
-  if ($name -eq 'Install.bat') { $answer = "12`r`n$answer" }
+  if ($name -eq 'Install.bat') { $answer = "1345`r`n$answer" }
   $answer | & (Join-Path $work $name)
   if (($LASTEXITCODE -eq 0) -ne $success) {throw "Unexpected exit from $name"}
 }
@@ -37,7 +37,7 @@ Copy-Item (Join-Path $Package 'AsterHydra.exe') $tool -Force
 Invoke-Check 'Install.bat' 'YES' $true
 if ((Get-FileHash $backup).Hash -ne $original -or (Get-FileHash $target).Hash -ne (Get-FileHash $source).Hash){throw 'Backup or install mismatch'}
 Invoke-Check 'Install.bat' 'YES' $true
-if ((Get-Content (Join-Path $mock 'aster-patches-1.4.0.txt') -Raw) -ne 'hydra gamebar') {throw 'Selection mismatch'}
+if ((Get-Content (Join-Path $mock 'aster-patches-1.4.0.txt') -Raw) -ne 'hydra ascendara kryoto ally') {throw 'Selection mismatch'}
 [IO.File]::AppendAllText($reader,'mismatch')
 Invoke-Check 'Restore.bat' 'YES' $false
 Copy-Item (Join-Path $work 'AsterHydra.exe') $reader -Force

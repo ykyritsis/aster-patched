@@ -40,9 +40,10 @@ set "READER_SHA=__READER_SHA__"
  " foreach($p in @($bak,$stamp,$reader,$prefs)){if(Test-Path -LiteralPath $p){throw ('Restore the previous patch first. Existing file: '+$p)}};" ^
  " Write-Host 'Back up aster.exe and its hash, replace aster.exe and add AsterHydra.exe.'; };" ^
  " Write-Host 'A = All    1 Hydra downloads    2 Xbox Game Bar (Ally)';" ^
- " [Console]::WriteLine('Choose A, 1 or 2. Enter cancels.'); $pick=[Console]::ReadLine();" ^
- " if (!$pick){exit 0}; if ($pick -match '^(a|all)$'){$pick='12'}; if ($pick -notmatch '^(1|2|12|21)$'){throw 'Invalid selection'};" ^
- " $names=@('hydra','gamebar'); $selected=($names | Where-Object {$pick.Contains([string]([array]::IndexOf($names,$_)+1))}) -join ' ';" ^
+ " Write-Host '3 Ascendara downloads    4 Kryoto downloads    5 Ally (Armoury Crate)';" ^
+ " [Console]::WriteLine('Choose A or numbers together (e.g. 134). Enter cancels.'); $pick=[Console]::ReadLine();" ^
+ " if (!$pick){exit 0}; if ($pick -match '^(a|all)$'){$pick='12345'}; if ($pick -notmatch '^[1-5]+$'){throw 'Invalid selection'};" ^
+ " $names=@('hydra','gamebar','ascendara','kryoto','ally'); $selected=($names | Where-Object {$pick.Contains([string]([array]::IndexOf($names,$_)+1))}) -join ' ';" ^
  " Write-Host 'Save enabled modules in' $prefs ':' $selected; Write-Host 'Patched SHA256:' $env:APP_SHA; Write-Host 'Helper SHA256:' $env:READER_SHA;" ^
  "} else {" ^
  " AssertFile $app $env:APP_SHA; AssertFile $reader $env:READER_SHA; $original=(Get-Content -LiteralPath $stamp -Raw).Trim(); AssertFile $bak $original;" ^

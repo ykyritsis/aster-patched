@@ -1,0 +1,221 @@
+diff --git a/src-tauri/src/handheld.rs b/src-tauri/src/handheld.rs
+index 171d856..d89963a 100644
+--- a/src-tauri/src/handheld.rs
++++ b/src-tauri/src/handheld.rs
+@@ -121,7 +121,33 @@ pub(crate) fn maker_app(name: &str) -> bool { board().is_some() && named_as_make
+ pub(crate) struct Power { min: u32, max: u32, watts: Option<u32> }
+ 
+ #[derive(Serialize)]
+-pub(crate) struct Status { power: Option<Power>, charge: Option<bool> }
++pub(crate) struct Status { power: Option<Power>, charge: Option<bool>, ally: Option<Ally> }
++
++#[derive(Serialize)]
++struct Ally {
++    mode: Option<u32>, limits: Option<[u32; 3]>, battery: Option<u8>,
++    plugged: Option<bool>, remaining: Option<u32>,
++}
++
++fn companion(board: Board) -> bool {
++    matches!(board, Board::Asus(..)) && crate::library::selected("ally")
++}
++
++#[cfg(windows)]
++fn ally_status(board: Board) -> Option<Status> {
++    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
++    let Board::Asus(limits, boost) = board else { return None };
++    let reading = crate::handheld_asus::perform(limits, boost, Order::Read);
++    let mut state: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
++    let available = unsafe { GetSystemPowerStatus(&mut state) } != 0;
++    let plugged = (available && state.ACLineStatus <= 1).then_some(state.ACLineStatus == 1);
++    Some(Status { power: None, charge: None, ally: Some(Ally {
++        mode: reading.and_then(|r| r.mode),
++        limits: reading.and_then(|r| r.limit).map(|l| l.rails),
++        battery: (available && state.BatteryLifePercent <= 100).then_some(state.BatteryLifePercent),
++        plugged, remaining: (plugged == Some(false) && state.BatteryLifeTime < u32::MAX).then_some(state.BatteryLifeTime),
++    }) })
++}
+ 
+ const REFUSED: &str = "The device did not accept the power limit";
+ const CHARGE_REFUSED: &str = "Windows could not apply that power setting";
+@@ -146,18 +172,24 @@ pub(crate) async fn open_ally_game_bar() -> Result<(), String> {
+ /// Nothing at all on a PC that has no limit to set: the panel never asks again there.
+ #[tauri::command]
+ pub(crate) async fn handheld_status() -> Option<Status> {
++    #[cfg(windows)]
++    if let Some(ally) = board().filter(|b| companion(*b)) {
++        return tauri::async_runtime::spawn_blocking(move || ally_status(ally)).await.ok().flatten();
++    }
+     if !power::here() { return None; }
+-    Some(tauri::async_runtime::spawn_blocking(power::status).await.ok().flatten().unwrap_or(Status { power: None, charge: None }))
++    Some(tauri::async_runtime::spawn_blocking(power::status).await.ok().flatten().unwrap_or(Status { power: None, charge: None, ally: None }))
+ }
+ 
+ /// No watts: the maker's own limits again.
+ #[tauri::command]
+ pub(crate) async fn handheld_set_limit(watts: Option<u32>) -> Result<Status, String> {
++    if board().is_some_and(companion) { return Err("Use Armoury Crate to change Ally hardware settings".into()); }
+     tauri::async_runtime::spawn_blocking(move || power::set_limit(watts)).await.ok().flatten().ok_or_else(|| REFUSED.into())
+ }
+ 
+ #[tauri::command]
+ pub(crate) async fn handheld_set_charge(on: bool) -> Result<Status, String> {
++    if board().is_some_and(companion) { return Err("Use Armoury Crate to change Ally hardware settings".into()); }
+     tauri::async_runtime::spawn_blocking(move || power::set_charge(on)).await.ok().flatten().ok_or_else(|| CHARGE_REFUSED.into())
+ }
+ 
+@@ -229,6 +261,7 @@ mod power {
+     }
+ 
+     fn device(board: Board, order: Order, patience: Duration) -> Option<Reading> {
++        if super::companion(board) && order != Order::Read { return None; }
+         let reading = match board {
+             Board::Asus(limits, boost) => asus::perform(limits, boost, order),
+             Board::Lenovo(limits) => lenovo::ask(limits, order, patience),
+@@ -303,6 +336,7 @@ mod power {
+     /// Aster is being uninstalled: the maker's limits, when an Aster that was ended could not give them back.
+     pub(crate) fn leave(data: &Path) {
+         let Some(board) = board().filter(|board| *board != Board::Programs) else { return };
++        if super::companion(board) { return; }
+         let file = data.join("power-limit.json");
+         let Ok(mut note) = read_note(&file, kind(board)) else { return };
+         let Some(applied) = note.applied else { return };
+@@ -389,7 +423,7 @@ mod power {
+             Status {
+                 power: now.limit.map(|limit| Power { min: limit.min, max: limit.max,
+                     watts: self.note.applied.and(self.note.chosen).map(|watts| watts.clamp(limit.min, limit.max)) }),
+-                charge: now.charge,
++                charge: now.charge, ally: None,
+             }
+         }
+     }
+@@ -422,7 +456,7 @@ mod power {
+         static NOTED: AtomicBool = AtomicBool::new(false);
+         if !NOTED.swap(true, Ordering::AcqRel) { crate::log::info(&format!("handheld: the device answers {now:?}")); }
+         // A device that did not answer has no rows this time; the next opening asks again.
+-        let Some(now) = now else { return Some(Status { power: None, charge: None }) };
++        let Some(now) = now else { return Some(Status { power: None, charge: None, ally: None }) };
+         work.step_aside(&now);
+         Some(work.status(&now))
+     }
+@@ -493,7 +527,7 @@ mod power {
+     pub(crate) fn start(app: &AppHandle) {
+         let Some(board) = board() else { return };
+         crate::log::info(&format!("handheld: {board:?}"));
+-        if board == Board::Programs { return; }
++        if board == Board::Programs || super::companion(board) { return; }
+         let Some(state) = app.try_state::<AppState>() else { return };
+         let file = state.dir().join("power-limit.json");
+         let note = match read_note(&file, kind(board)) {
+diff --git a/src/components/SettingsShortcutIcon.tsx b/src/components/SettingsShortcutIcon.tsx
+index c7359a3..f8232ed 100644
+--- a/src/components/SettingsShortcutIcon.tsx
++++ b/src/components/SettingsShortcutIcon.tsx
+@@ -160,6 +160,9 @@ const settingsIcons: Record<string, string> = {
+   "power-boost": "bolt",
+   "power-downloads": "moon-off",
+   "handheld:power": "gauge",
++  "handheld:ally-profile": "device-gamepad-2",
++  "handheld:ally-limits": "gauge",
++  "handheld:ally-battery": "battery",
+   "handheld:gamebar": "brand-xbox",
+   "handheld:charge": "shield-bolt",
+   "handheld:app:": "device-gamepad-2",
+diff --git a/src/handheldControls.test.mjs b/src/handheldControls.test.mjs
+index cc8a666..609c241 100644
+--- a/src/handheldControls.test.mjs
++++ b/src/handheldControls.test.mjs
+@@ -66,3 +66,35 @@ test("Game Bar works without power controls and waits for the panel to close", a
+     }
+   }
+ });
++
++test("Ally companion opens Armoury Crate without exposing write controls", async () => {
++  const app = { id: "app:asus", name: "Armoury Crate SE", kind: "app", tags: ["handheld"] };
++  const state = [], calls = [], opened = [];
++  let index = 0;
++  const hook = runInNewContext(stripTypeScriptTypes(source.replace(/^import .*$/gm, "").replaceAll("export ", "")) + "\nuseHandheldControls", {
++    useState(initial) {
++      const slot = index++;
++      return [slot in state ? state[slot] : initial, value => { state[slot] = value; }];
++    },
++    useEffect: fn => fn(), useRef: current => ({ current }), useMemo: fn => fn(),
++    useStore: () => [app], t: x => x, toast() {}, isTauri: true, listen: async () => () => {},
++    invoke: async command => {
++      calls.push(command);
++      return command === "handheld_status" ? {
++        ally: { mode: 1, limits: [25, 30, 35], plugged: false, battery: 60, remaining: 3000 },
++        charge: true, power: { watts: 25, min: 7, max: 30 },
++      } : false;
++    },
++  });
++  function render() { index = 0; return hook(true, game => opened.push(game.id), assert.fail); }
++  render();
++  await Promise.resolve();
++  const tiles = render();
++  assert.equal(tiles.length, 3);
++  assert.ok(tiles.every(t => t.kind === "action"));
++  assert.match(tiles[0].detail, /Turbo.*25 W/);
++  assert.match(tiles[2].detail, /60%.*50 min/);
++  tiles.forEach(tile => tile.run());
++  assert.deepEqual(opened, ["app:asus"]);
++  assert.ok(!calls.some(c => c.startsWith("handheld_set")));
++});
+diff --git a/src/useHandheldControls.ts b/src/useHandheldControls.ts
+index 8cf8fcb..fca7244 100644
+--- a/src/useHandheldControls.ts
++++ b/src/useHandheldControls.ts
+@@ -9,8 +9,9 @@ import { toast, useStore } from "./store";
+ import type { Game } from "./types";
+ 
+ type Power = { min: number; max: number; watts: number | null };
+-type Status = { power: Power | null; charge: boolean | null };
+-type HandheldControl = { id: string; label: string; icon: string } & (
++type Ally = { mode: number | null; limits: number[] | null; plugged: boolean | null; battery: number | null; remaining: number | null };
++type Status = { ally?: Ally | null; power: Power | null; charge: boolean | null };
++type HandheldControl = { id: string; label: string; icon: string; detail?: string } & (
+   | { kind: "level"; value: number; scale: RadeonScale; set: (value: number) => void; adjust: (direction: -1 | 1) => void }
+   | { kind: "toggle"; checked: boolean; run: () => void }
+   | { kind: "action"; run: () => void }
+@@ -114,7 +115,24 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+         void invoke<void>("open_ally_game_bar").catch((error) => toast(errorText(error), "warn"));
+       }) });
+   }
+-  const power = status?.power;
++  const ally = status?.ally;
++  const armoury = ally && programs.find(app => /^armoury crate(?: |$)/i.test(app.name));
++  if (ally) {
++    const mode = ally.mode === 0 ? "Performance" : ally.mode === 1 ? "Turbo" : ally.mode === 2 ? "Silent" : "ASUS";
++    const watts = ally.limits?.map(w => w > 0 ? w + " W" : "—");
++    const powerSource = ally.plugged === null ? "" : ally.plugged ? "Plugged in" : "Battery";
++    const battery = [powerSource, ally.battery !== null ? ally.battery + "%" : "",
++      ally.remaining ? "~" + Math.ceil(ally.remaining / 60) + " min" : ""].filter(Boolean).join(" · ");
++    controls.push({ id: "handheld:ally-profile", label: "Armoury Crate", icon: "gamepad", kind: "action",
++      detail: [mode, watts?.[0], powerSource].filter(Boolean).join(" · "),
++      run: () => { if (armoury) openApp(armoury); else toast("Open ASUS Command Center to adjust operating mode and fans.", "info"); } });
++    controls.push({ id: "handheld:ally-limits", label: "Ally power limits", icon: "activity", kind: "action",
++      detail: watts?.some(w => w !== "—") ? "SPL / SPPT / FPPT · " + watts.join(" / ") : "Firmware limits unavailable",
++      run: () => { load(); toast("Power limits and fan curves are managed by Armoury Crate.", "info"); } });
++    controls.push({ id: "handheld:ally-battery", label: "Ally battery", icon: "battery", kind: "action",
++      detail: battery || "Unavailable", run: () => load() });
++  }
++  const power = ally ? null : status?.power;
+   if (power) {
+     const max = power.max - power.min + 1;
+     const set = (next: number) => {
+@@ -131,7 +149,7 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+       scale: { max, step: 1, text: (position) => { const watts = wattsAt(power.min, position); return watts === null ? t("Automatic") : `${watts} W`; } },
+       adjust: (direction) => set((wanted.current?.position ?? positionOf(power)) + direction) });
+   }
+-  const charge = status?.charge;
++  const charge = ally ? null : status?.charge;
+   if (charge != null) {
+     controls.push({ id: "handheld:charge", label: t("Protect the battery"), icon: "battery", kind: "toggle", checked: charge, run: () => {
+       if (charging.current) return;
+@@ -143,6 +161,7 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+     } });
+   }
+   for (const app of programs) {
++    if (app === armoury) continue;
+     controls.push({ id: `handheld:app:${app.id}`, label: app.name, icon: "gamepad", kind: "action", run: () => openApp(app) });
+   }
+   return controls;

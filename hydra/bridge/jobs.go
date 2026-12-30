@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,13 +15,13 @@ import (
 )
 
 type request struct {
-	Action, ID, Key, Location, Program, Root, GameKey string
-	Sources                                           []string
+	Action, ID, Key, Location, Program, Root, GameKey, Provider, Direct, Title string
+	Sources                                                                    []string
 }
 type job struct {
-	ID, Key, Folder, Tag, Program, Ready string
-	Total                                int64
-	Complete                             bool
+	ID, Key, Folder, Tag, Program, Ready, Provider, GameKey, Title string
+	Total                                                          int64
+	Complete                                                       bool
 }
 
 var validID = regexp.MustCompile("^hydraneo-[a-f0-9]{64}$")
@@ -152,15 +154,15 @@ func handle(ctx context.Context, q request, report notify) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		link := ""
+		link, digest := "", ""
 		for _, o := range choices.Options {
 			if o.Key == q.Key && o.Reason == "" {
-				link = o.uri
+				link, digest = o.uri, o.digest
 				break
 			}
 		}
 		if link == "" {
-			return nil, errors.New("Source unavailable. Refresh your sources in Hydra.")
+			return nil, errors.New("Source unavailable. Refresh the launcher or cancel and choose another source.")
 		}
 		if j.ID == "" {
 			if !local(q.Location) {
@@ -170,7 +172,7 @@ func handle(ctx context.Context, q request, report notify) (any, error) {
 			if e != nil {
 				return nil, e
 			}
-			j = job{ID: id, Key: q.Key, Folder: folder}
+			j = job{ID: id, Key: q.Key, Folder: folder, Provider: q.Provider, GameKey: q.GameKey, Title: q.Title}
 			if e = j.save(); e != nil {
 				os.Remove(folder)
 				return nil, e
@@ -178,6 +180,21 @@ func handle(ctx context.Context, q request, report notify) (any, error) {
 		}
 		if e = transfer(ctx, client, &j, link, report); e != nil {
 			return nil, e
+		}
+		if digest != "" {
+			f, err := os.Open(filepath.Join(j.Folder, "download.part"))
+			if err != nil {
+				return nil, err
+			}
+			hash := sha256.New()
+			_, err = io.Copy(hash, cancelReader{ctx, f})
+			f.Close()
+			if err != nil {
+				return nil, err
+			}
+			if !strings.EqualFold(fmt.Sprintf("%x", hash.Sum(nil)), digest) {
+				return nil, errors.New("Kryoto checksum mismatch. Cancel and choose another source.")
+			}
 		}
 		j.Complete = true
 		if e = j.save(); e != nil {
