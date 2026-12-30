@@ -33,6 +33,10 @@
 
 All four integrations show achievement progress when the launcher saves it locally. Some games only have counts.
 
+## Xbox Game Bar on Ally
+
+[Build on Windows](docs/guide.md#build-on-your-windows-pc) and choose **6** or **A** in the generated installer. On ROG Ally and ROG Xbox Ally models, open **Quick Settings → Performance → Xbox Game Bar** to send **Win + G**. You can pin it for quicker access. Release 7.1 doesn't include this shortcut.
+
 ## Want automatic sync?
 
 Release 7.1 uses manual refresh. **Automatic sync and live Hydra detection are in the source build only.** [Build on Windows](docs/guide.md#build-on-your-windows-pc) using **Build.bat**. The top-level Install.bat in the source ZIP downloads the published release.

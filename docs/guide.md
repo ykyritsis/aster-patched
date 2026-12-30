@@ -38,13 +38,15 @@ Steam’s hidden collection is respected by default. Re-show a game in Aster or 
 
 The script fetches the pinned Aster revision, applies the patches, runs tests and builds a Windows ZIP. It opens the output folder under `local-build`. Nothing is installed or published. Run **Install.bat** from the generated package to install.
 
+For **Xbox Game Bar**, select **6** on its own, combine it with other numbers, or choose **A** for all. On supported ROG Ally and ROG Xbox Ally models, select **Quick Settings → Performance → Xbox Game Bar**. Aster closes the panel before sending **Win + G**. The shortcut requires Windows Game Bar to be installed and enabled.
+
 The first compile can take a while. Subsequent builds reuse Cargo dependencies and the previous executable when the patch files and upstream version match. Edit the patch files in `patches`, not the generated checkout. To force a clean build, rename `local-build` before running the BAT again. Keep older packages for Restore.bat.
 
 GitHub Actions runs only if started manually. A manual run on main publishes a release.
 
 ## Source
 
-The [combined patch](../patches/all-in-one.patch) targets [a25a29a](https://github.com/LoZazaMastro/Aster/commit/a25a29ad6805d742bb5235651ebdebfc8dd390c8). Apply [04](../patches/04-achievements-and-selection.patch) after the combined patch for achievement support and module selection, followed by [05](../patches/05-imported-sync.patch) for automatic syncing. The [Windows workflow](../.github/workflows/build.yml) documents the full build. The standard build omits the optional 32-bit in-game overlay compiler.
+The [combined patch](../patches/all-in-one.patch) targets [a25a29a](https://github.com/LoZazaMastro/Aster/commit/a25a29ad6805d742bb5235651ebdebfc8dd390c8). Apply [04](../patches/04-achievements-and-selection.patch) after the combined patch for achievement support and module selection, followed by [05](../patches/05-imported-sync.patch) for automatic syncing and [06](../patches/06-ally-game-bar.patch) for the Ally Game Bar shortcut. The [Windows workflow](../.github/workflows/build.yml) documents the full build. The standard build omits the optional 32-bit in-game overlay compiler.
 
 For older source-only combinations without 04, use 01 for Steam visibility, 02 for RecompLauncher, then **one** 03 file. Use 03-launchers-after-recomp when including 02, or 03-launchers otherwise. The launcher patch requires the [Go reader](../hydra/bridge) beside aster.exe. Use Git apply on a clean upstream checkout. The separate Hydra exporter targets Hydra itself.
 

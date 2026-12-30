@@ -39,10 +39,10 @@ set "READER_SHA=__READER_SHA__"
  " if ($change){AssertFile $reader $env:READER_SHA; AssertFile $bak (Get-Content -LiteralPath $stamp -Raw).Trim()} else {" ^
  " foreach($p in @($bak,$stamp,$reader,$prefs)){if(Test-Path -LiteralPath $p){throw ('Restore the previous patch first. Existing file: '+$p)}};" ^
  " Write-Host 'Back up aster.exe and its hash, replace aster.exe and add AsterLibraries.exe.'; };" ^
- " Write-Host 'A = All    1 Hydra Neo    2 Kryoto    3 Ascendara    4 RecompLauncher    5 Steam hidden games';" ^
+ " Write-Host 'A = All    1 Hydra Neo    2 Kryoto    3 Ascendara    4 RecompLauncher    5 Steam hidden games    6 Xbox Game Bar (Ally)';" ^
  " [Console]::WriteLine('Choose A or numbers together (e.g. 124). Enter cancels.'); $pick=[Console]::ReadLine();" ^
- " if (!$pick){exit 0}; if ($pick -match '^(a|all)$'){$pick='12345'}; if ($pick -notmatch '^[1-5]+$'){throw 'Invalid selection'};" ^
- " $names=@('hydra','kryoto','ascendara','recomp','steam'); $selected=($names | Where-Object {$pick.Contains([string]([array]::IndexOf($names,$_)+1))}) -join ' ';" ^
+ " if (!$pick){exit 0}; if ($pick -match '^(a|all)$'){$pick='123456'}; if ($pick -notmatch '^[1-6]+$'){throw 'Invalid selection'};" ^
+ " $names=@('hydra','kryoto','ascendara','recomp','steam','gamebar'); $selected=($names | Where-Object {$pick.Contains([string]([array]::IndexOf($names,$_)+1))}) -join ' ';" ^
  " Write-Host 'Save enabled modules in' $prefs ':' $selected; Write-Host 'Patched SHA256:' $env:APP_SHA; Write-Host 'Reader SHA256:' $env:READER_SHA;" ^
  "} else {" ^
  " AssertFile $app $env:APP_SHA; AssertFile $reader $env:READER_SHA; $original=(Get-Content -LiteralPath $stamp -Raw).Trim(); AssertFile $bak $original;" ^
