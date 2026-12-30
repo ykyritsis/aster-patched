@@ -1,9 +1,9 @@
 diff --git a/src-tauri/src/hydra_install.rs b/src-tauri/src/hydra_install.rs
 new file mode 100644
-index 0000000..4d5c829
+index 0000000..b1b2f3e
 --- /dev/null
 +++ b/src-tauri/src/hydra_install.rs
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,106 @@
 +// Only the bundled library helper sees source URLs. Close its stdin to interrupt
 +// a transfer. Closing Aster also closes the pipe, leaving a resumable partial.
 +use serde_json::Value;
@@ -11,18 +11,53 @@ index 0000000..4d5c829
 +use std::process::{ChildStdin, Command, Stdio};
 +use std::sync::Mutex;
 +
++// Preserve the 1.3.5 patch's on-disk job names while using 1.4's native game IDs.
++fn job_id(shop: &str, object: &str) -> String {
++    use sha2::{Digest, Sha256};
++    let encode = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC)
++        .to_string().replace("%2D", "-").replace("%5F", "_").replace("%7E", "~").replace("%20", "+");
++    let uri = format!("hydralauncher://run?shop={}&objectId={}", encode(shop), encode(object));
++    format!("hydraneo-{:x}", Sha256::digest(uri.as_bytes()))
++}
++
++pub(crate) fn registered(shop: &str, object: &str) -> Option<std::path::PathBuf> {
++    let id = job_id(shop, object);
++    let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Aster").join("HydraInstalls").join(format!("{id}.json"));
++    let file = std::fs::File::open(path).ok()?;
++    if file.metadata().ok()?.len() > 128 * 1024 { return None; }
++    let job: Value = serde_json::from_reader(file).ok()?;
++    if job["ID"].as_str()? != id.as_str() { return None; }
++    let exe = std::path::PathBuf::from(job["Program"].as_str()?);
++    (crate::library::launchers::here(&exe) && exe.extension()?.eq_ignore_ascii_case("exe") && exe.is_file()).then_some(exe)
++}
++
 +static ACTIVE: Mutex<Option<(String, ChildStdin)>> = Mutex::new(None);
 +
 +#[tauri::command]
-+pub(crate) async fn hydra_install(window: tauri::Window, request: Value, events: tauri::ipc::Channel<Value>) -> Result<Value, String> {
++pub(crate) async fn hydra_install(window: tauri::Window, state: tauri::State<'_, crate::store::AppState>, request: Value, events: tauri::ipc::Channel<Value>) -> Result<Value, String> {
 +    if window.label() != "main" || !crate::library::selected("hydra") {
 +        return Err("Hydra integration is unavailable".into());
 +    }
++    let game = crate::find_game(&state, request["ID"].as_str().ok_or("Missing game")?).ok_or("Game unavailable")?;
++    if game.source != "hydra" || game.installed { return Err("Game unavailable".into()); }
++    let crate::model::Launch::Uri { uri } = game.launch else { return Err("No Hydra link".into()) };
++    let link = tauri::Url::parse(&uri).map_err(|_| "Invalid Hydra link")?;
++    let field = |name: &str| link.query_pairs().find(|(key, _)| key.as_ref() == name).map(|(_, value)| value.into_owned());
++    let shop = field("shop").ok_or("Missing shop")?;
++    let object = field("objectId").ok_or("Missing game")?;
++    let mut request = request;
++    request["ID"] = Value::String(format!("hydra:{}", job_id(&shop, &object)));
++    request["GameKey"] = Value::String(format!("{shop}:{object}"));
 +    tauri::async_runtime::spawn_blocking(move || run(request, events))
 +        .await.map_err(|_| "Hydra transfer worker stopped".to_string())?
 +}
 +
-+fn run(request: Value, events: tauri::ipc::Channel<Value>) -> Result<Value, String> {
++fn run(mut request: Value, events: tauri::ipc::Channel<Value>) -> Result<Value, String> {
++    if matches!(request["Action"].as_str(), Some("options" | "download")) {
++        let (root, ids) = crate::library::launchers::download_sources()?;
++        request["Root"] = serde_json::json!(root);
++        request["Sources"] = serde_json::json!(ids);
++    }
 +    let action = request["Action"].as_str().ok_or("Missing operation")?;
 +    let id = request["ID"].as_str().ok_or("Missing game")?;
 +    if !id.starts_with("hydra:hydraneo-") { return Err("Invalid game".into()); }
@@ -36,7 +71,7 @@ index 0000000..4d5c829
 +    if active.as_ref().is_some_and(|(running, _)| running == id || action == "download") {
 +        return Err("Transfer already active".into());
 +    }
-+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("AsterLibraries.exe");
++    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("AsterHydra.exe");
 +    let mut command = Command::new(exe);
 +    #[cfg(windows)]
 +    {
@@ -70,11 +105,16 @@ index 0000000..4d5c829
 +    }
 +    result
 +}
++
++#[test]
++fn keeps_existing_hydra_job_ids() {
++    assert_eq!(job_id("steam", "42"), "hydraneo-cdc47985f5d5ed45ba08754a3a8fa97cd011b7efc263e7f745b88cd16b2e0c05");
++}
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index fc29630..c774d1a 100644
+index 9da0029..1d15674 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -251,6 +251,7 @@ mod steam_dialog_uia;
+@@ -277,6 +277,7 @@ mod steam_dialog_uia;
  #[cfg(windows)]
  mod xenia_prompt;
  mod library;
@@ -82,7 +122,7 @@ index fc29630..c774d1a 100644
  mod log;
  mod failure;
  mod model;
-@@ -4540,6 +4541,7 @@ pub fn run() {
+@@ -4681,6 +4682,7 @@ pub fn run() {
              power_settings::power_settings_set_plan,
              power_settings::power_settings_set_boost,
              power_settings::power_settings_set_profile,
@@ -90,29 +130,104 @@ index fc29630..c774d1a 100644
              handheld::ally_game_bar_available,
              handheld::open_ally_game_bar,
              handheld::handheld_status,
-diff --git a/src-tauri/src/library/companions.rs b/src-tauri/src/library/companions.rs
-index 5dcf953..a85eb2b 100644
---- a/src-tauri/src/library/companions.rs
-+++ b/src-tauri/src/library/companions.rs
-@@ -68,6 +68,8 @@ fn read(source: &'static str) -> Result<Scan, &'static str> {
-         let target = Path::new(&row.exe);
-         let valid = target.is_absolute() && target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-         let launch = match source {
-+            "hydra" if row.url.is_empty() && valid && row.installed && target.is_file() => Launch::Exe {
-+                path: row.exe.clone(), args: vec![], cwd: target.parent().map(|p| p.to_string_lossy().into_owned()) },
-             "hydra" if row.url.starts_with("hydralauncher://run?shop=") => Launch::Uri { uri: row.url },
-             "kryoto" if row.url == format!("kryoto://library/{}", row.id) => Launch::Uri { uri: row.url },
-             "ascendara" if valid => {
+diff --git a/src-tauri/src/library/launchers.rs b/src-tauri/src/library/launchers.rs
+index 246f355..1355fe2 100644
+--- a/src-tauri/src/library/launchers.rs
++++ b/src-tauri/src/library/launchers.rs
+@@ -186,6 +186,9 @@ pub(super) fn watched_folders(source: &str) -> Vec<(PathBuf, bool)> {
+     match source {
+         "hydra" => if let Some(data) = hydra_data().filter(|data| data.join("hydra-db").is_dir()) {
+             out.push((data.join("hydra-db"), false));
++            if super::selected("hydra") && data.join("AsterAchievements").is_dir() {
++                out.push((data.join("AsterAchievements"), false));
++            }
+             out.extend(hydra_hook().map(|folder| (folder, true)));
+             out.extend(emulator_saves().into_iter().map(|folder| (folder, true)));
+         },
+@@ -349,6 +352,15 @@ pub(crate) fn listed(definitions: &[Value], earned: &Earned) -> Vec<Achievement>
+ 
+ // ---- Hydra ----------------------------------------------------------------------------------------
+ 
++// Read source identifiers through the same snapshot reader used by stock Aster.
++pub(crate) fn download_sources() -> Result<(PathBuf, Vec<String>), String> {
++    let root = hydra_data().ok_or("Hydra profile unavailable")?;
++    let data = super::level_db::read(&root.join("hydra-db"), &[b"!downloadSources!"])?;
++    let ids = data.keys().filter_map(|k| std::str::from_utf8(k).ok()?.strip_prefix("!downloadSources!"))
++        .filter(|id| !id.is_empty() && id.len() <= 240).map(str::to_owned).collect();
++    Ok((root, ids))
++}
++
+ fn hydra_data() -> Option<PathBuf> {
+     match std::env::var_os("HYDRA_USER_DATA").filter(|folder| !folder.is_empty()) {
+         Some(folder) => Some(PathBuf::from(folder)).filter(|folder| here(folder)),
+@@ -364,7 +376,7 @@ fn hydra_hook() -> Option<PathBuf> {
+ 
+ fn hydra() -> Reading {
+     let Some(data) = hydra_data().filter(|data| data.join("hydra-db").join("CURRENT").is_file()) else { return Ok((Vec::new(), None)) };
+-    let entries = super::level_db::read(&data.join("hydra-db"), &[b"!games!", b"!gameShopAssets!", b"!emulators!", b"!retroarch!config"])?;
++    let entries = super::level_db::read(&data.join("hydra-db"), &[b"!games!", b"!gameShopAssets!", b"!emulators!", b"!retroarch!config", b"user"])?;
+     let saves: Vec<PathBuf> = hydra_hook().into_iter().chain(emulator_saves()).collect();
+     Ok((hydra_games(&entries, &data.join("Assets"), &saves), None))
+ }
+@@ -403,6 +415,7 @@ fn hydra_console(entries: &super::level_db::Entries, game: &Value) -> Option<(Pa
+ }
+ 
+ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &[PathBuf]) -> Vec<Found> {
++    let account = entries.get(&b"user"[..]).and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+     entries.iter().filter(|(key, _)| key.starts_with(b"!games!")).filter_map(|(key, value)| {
+         let game: Value = serde_json::from_slice(value).ok()?;
+         let (shop, object) = (text(&game, "shop"), text(&game, "objectId"));
+@@ -416,7 +429,16 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
+         let id: String = format!("{shop}-{object}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+         let mut row = Game::new("hydra", id, title, Launch::Uri { uri: format!("hydralauncher://run?shop={}&objectId={}", coded(shop), coded(object)) });
+         row.installed = false;
+-        let path = PathBuf::from(text(&game, "executablePath"));
++        let mut path = PathBuf::from(text(&game, "executablePath"));
++        if shop != "launchbox" && super::selected("hydra") && program(&path).is_none() {
++            row.tags.push("aster-hydra-install".into());
++            if let Some(exe) = crate::hydra_install::registered(shop, object) {
++                row.tags.push("aster-hydra-local".into());
++                row.launch = Launch::Exe { path: exe.to_string_lossy().into_owned(), args: vec![],
++                    cwd: exe.parent().map(|p| p.to_string_lossy().into_owned()) };
++                path = exe;
++            }
++        }
+         let program = program(&path);
+         if let Some(program) = program { installed_at(&mut row, program); }
+         if shop == "launchbox" && program.is_none() {
+@@ -447,7 +469,20 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
+         let app = Some(field(&game, "objectId")).filter(|_| shop == "steam").and_then(steam_app);
+         about_steam(&mut row, app);
+         if row.art.cover.is_empty() { row.art.cover = wide; }
+-        let list = app.and_then(|app| Some(listed(&definitions(program), &earned(app, saves)?))).unwrap_or_default();
++        // Optional per-account named lists from the old exporter supplement stock local definitions.
++        let export = || -> Option<Vec<Achievement>> {
++            if !super::selected("hydra") { return None; }
++            let user = text(account.as_ref()?, "id");
++            let key = format!("{shop}:{object}");
++            if user.is_empty() || key.len() > 100 { return None; }
++            let name: String = key.bytes().map(|b| format!("{b:02x}")).collect();
++            let path = own_pictures.parent()?.join("AsterAchievements").join(format!("{name}.json"));
++            let data = json(&path).ok()??;
++            if text(&data, "user") != user { return None; }
++            serde_json::from_value(data["list"].clone()).ok()
++        };
++        let list = export().filter(|list| !list.is_empty()).or_else(|| app.and_then(|app|
++            Some(listed(&definitions(program), &earned(app, saves)?)))).unwrap_or_default();
+         let count = |key: &str| field(&game, key).as_f64().filter(|count| *count >= 0.0 && *count < 1e6).map(|count| count as u32);
+         Some(Found { game: row, list, unlocked: count("unlockedAchievementCount"), total: count("achievementCount"), pictures: used.then(|| own_pictures.to_owned()) })
+     }).collect()
 diff --git a/src/activityRows.ts b/src/activityRows.ts
-index 8ea9e3d..df3fcac 100644
+index 4d8d324..fa514e9 100644
 --- a/src/activityRows.ts
 +++ b/src/activityRows.ts
-@@ -1,3 +1,4 @@
+@@ -1,4 +1,5 @@
+ // Aster, © 2026 LoZazaMastro. GPL-3.0-or-later with the terms in NOTICE.md: keep this line.
 +import { resumeHydra, stopHydra } from "./hydraInstall";
  import { useEffect, useReducer } from "react";
  import { activityProgress, steamGameplayHold, useActivityTransfers, type ActivityRow, type ActivityState } from "./activityTransfers";
  import { batchRoutes, cancelBatch, useBatchQueue } from "./backgroundBatches";
-@@ -35,7 +36,7 @@ export function useActivityRows(): ActivityRow[] {
+@@ -36,7 +37,7 @@ export function useActivityRows(): ActivityRow[] {
      if (!state) continue;
      const game = gameById(install.id);
      const source = game?.source ?? install.id.split(":", 1)[0];
@@ -121,7 +236,7 @@ index 8ea9e3d..df3fcac 100644
      const canStopWaiting = game && canStopLauncherWait(game, install);
      const openClient = () => openInstallClient(install.id).catch((error) => toast(errorText(error), "warn"));
      const openGame = () => useStore.setState({ detailsId: install.id, overlay: null });
-@@ -44,7 +45,7 @@ export function useActivityRows(): ActivityRow[] {
+@@ -45,7 +46,7 @@ export function useActivityRows(): ActivityRow[] {
      // progress visible without inferring why it stopped or losing its position.
      const interrupted = source === "steam" && install.state === "pending"
        && install.downloaded > 0 && install.downloaded < install.total;
@@ -130,7 +245,7 @@ index 8ea9e3d..df3fcac 100644
      const playing = !complete && source === "steam" && running.some((r) =>
        r.detected && r.id !== install.id && r.id.startsWith("steam:"));
      const hold = steamGameplayHold(install, playing, now, idleAfter);
-@@ -54,7 +55,7 @@ export function useActivityRows(): ActivityRow[] {
+@@ -55,7 +56,7 @@ export function useActivityRows(): ActivityRow[] {
      rows.push({
        id: `install:${install.id}`, kind: "install", gameId: game?.id, state,
        icon: "install-start", image: game?.art.squareCover?.[0] ?? game?.art.cover[0],
@@ -139,7 +254,7 @@ index 8ea9e3d..df3fcac 100644
          : hold === "idle" ? t("No progress while a game is running")
          : waitingForUpdate && !install.queuePosition ? t("Update queued") : (game && launcherInstallStatus(game, install)) ?? installLabel(install),
        // No speed while the store checks files or waits to try again: nothing is coming down.
-@@ -63,8 +64,10 @@ export function useActivityRows(): ActivityRow[] {
+@@ -64,8 +65,10 @@ export function useActivityRows(): ActivityRow[] {
        progress: (state === "queued" && !interrupted) || (state === "processing" && !applying) ? undefined : activityProgress(install.downloaded, install.total, "bytes")
          ?? (install.percent > 0 ? activityProgress(install.percent, 100, "percent") : undefined),
        open: game || source === "steam" ? openGame : openClient,
@@ -153,15 +268,16 @@ index 8ea9e3d..df3fcac 100644
          : state === "stopping" ? undefined : canStopWaiting ? {
          kind: "cancel", run: () => cancelInstall(game), confirmation: stopLauncherWaitPrompt(game.source),
 diff --git a/src/components/StoreInstallDialog.tsx b/src/components/StoreInstallDialog.tsx
-index 44f9099..f1592ad 100644
+index b9e1f6b..e0b571e 100644
 --- a/src/components/StoreInstallDialog.tsx
 +++ b/src/components/StoreInstallDialog.tsx
-@@ -1,3 +1,4 @@
+@@ -1,4 +1,5 @@
+ // Aster, © 2026 LoZazaMastro. GPL-3.0-or-later with the terms in NOTICE.md: keep this line.
 +import { stopHydra, hydraOptions, queueHydra, showHydraFolder, registerHydra, type Catalog } from "../hydraInstall";
  import { useSurfaceDialog } from "../surface";
  import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
  import { activityOrigin, type ActivityOrigin } from "../activityFlights";
-@@ -18,6 +19,7 @@ import { languageNames } from "../gameLanguages";
+@@ -19,6 +20,7 @@ import { languageNames } from "../gameLanguages";
  import { FolderPicker } from "./FolderPicker";
  import { HintBar } from "./Hints";
  import { Img } from "./Img";
@@ -169,7 +285,7 @@ index 44f9099..f1592ad 100644
  import { PanelList, type PanelRow } from "./PanelList";
  import { SettingsShortcutIcon } from "./SettingsShortcutIcon";
  import "./action-confirmation.css";
-@@ -33,6 +35,14 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+@@ -34,6 +36,14 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
    const present = useIsPresent();
    const gogPortrait = useGogCover(game, { enabled: present });
    const reduced = useReducedMotion();
@@ -184,7 +300,7 @@ index 44f9099..f1592ad 100644
    const xbox = game.source === "xbox";
    const [options, setOptions] = useState<StoreInstallOptions>();
    const [location, setLocation] = useState("");
-@@ -57,6 +67,16 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+@@ -58,6 +68,16 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
  
    useEffect(() => {
      let live = true;
@@ -201,7 +317,7 @@ index 44f9099..f1592ad 100644
      if (xbox) {
        void api.xboxInstallVolumes(game.id).then(result => {
          if (!live || settled.current) return;
-@@ -93,13 +113,14 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+@@ -94,13 +114,14 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
    };
    const name = languageNames(options?.languages ?? []);
    const needed = (language ? options?.sizeByLanguage?.[language] : undefined) ?? options?.sizeBytes ?? null;
@@ -217,7 +333,7 @@ index 44f9099..f1592ad 100644
    const loading = xbox ? !volumes && !volumeError : !options;
    const install = () => {
      if (!canInstall) return;
-@@ -114,12 +135,25 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+@@ -115,12 +136,25 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
        const settings = useStore.getState().settings;
        if (!options?.steamLibraries && settings && settings.aster?.installFolder !== location) void saveSettings({ aster: { ...settings.aster, installFolder: location } });
        onClose();
@@ -245,7 +361,7 @@ index 44f9099..f1592ad 100644
      rows.push({
        id: "install-location", label: t("Installation drive"), leading: <SettingsShortcutIcon id="install-location" />,
        detail: t("{size} free", { size: size(volume.freeBytes) }),
-@@ -164,13 +198,19 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+@@ -165,13 +199,19 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
        },
      });
    }
@@ -267,7 +383,7 @@ index 44f9099..f1592ad 100644
    const active = present && !browsing;
    return <dialog ref={dialog} className="action-confirm store-install-dialog" aria-labelledby={titleId} aria-describedby={gameId}
      onCancel={(event) => {
-@@ -193,6 +233,15 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+@@ -194,6 +234,15 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
                <p className="keyflow-intro" id={gameId}>{game.name}</p>
              </div>
            </header>
@@ -283,7 +399,7 @@ index 44f9099..f1592ad 100644
            {short && <p className="keyflow-error" role="alert">
              {t("There isn't enough free space in the chosen folder for this game. Choose a folder on another drive.")}
            </p>}
-@@ -200,14 +249,19 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+@@ -201,14 +250,19 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
              {volumeError ?? t("No Xbox installation drives are available")}
            </p>}
            <PanelList title={title} rows={rows} active={active} settingsRows syncFocus embedded
@@ -362,7 +478,7 @@ index 0000000..ed5a3c9
 +});
 diff --git a/src/hydraInstall.ts b/src/hydraInstall.ts
 new file mode 100644
-index 0000000..21fde9c
+index 0000000..732c662
 --- /dev/null
 +++ b/src/hydraInstall.ts
 @@ -0,0 +1,132 @@
@@ -412,7 +528,7 @@ index 0000000..21fde9c
 +  try {
 +    for (const item of JSON.parse(localStorage.getItem(storage) ?? "[]")) {
 +      const { ID, Key, Location, ready: folder } = item;
-+      if (!useStore.getState().games.some(g => g.id === ID && g.source === "hydra" && !g.installed) || jobs.has(ID)) continue;
++      if (!useStore.getState().games.some(g => g.id === ID && g.source === "hydra" && g.tags?.includes("aster-hydra-install") && !g.installed) || jobs.has(ID)) continue;
 +      const job: Job = { ID, Key, Location, ready: folder };
 +      jobs.set(ID, job);
 +      if (folder) ready(job); else update(ID, "paused");
@@ -499,7 +615,7 @@ index 0000000..21fde9c
 +  } catch (e) { toast(errorText(e), "warn"); }
 +}
 diff --git a/src/store.ts b/src/store.ts
-index a222c22..3672430 100644
+index 3f5adc5..1ce600f 100644
 --- a/src/store.ts
 +++ b/src/store.ts
 @@ -1,3 +1,4 @@
@@ -507,7 +623,7 @@ index a222c22..3672430 100644
  import { beginLaunchTransition, type LaunchTransition } from "./launchTransition";
  import { measureStartup, startupMark } from "./startupTrace";
  import { gamePassPartner, partnerLibrary } from "./gamePassPartners";
-@@ -608,7 +609,7 @@ async function recordInstalled(game: Game, installedAt: number) {
+@@ -615,7 +616,7 @@ async function recordInstalled(game: Game, installedAt: number) {
  function rememberInstalls() {
    try {
      const installs = get().installs;
@@ -516,7 +632,7 @@ index a222c22..3672430 100644
      localStorage.setItem(INSTALLING_KEY, JSON.stringify(ids));
      localStorage.setItem(INSTALL_STARTS_KEY, JSON.stringify(Object.fromEntries(installStarts)));
      localStorage.setItem(INSTALLING_STORE_KEY, JSON.stringify(ids.map((id) => get().storeGames[id]).filter((g) => g?.id.startsWith("msstore:"))));
-@@ -825,6 +826,7 @@ async function initialize() {
+@@ -833,6 +834,7 @@ async function initialize() {
    const devStep = import.meta.env.DEV ? new URLSearchParams(location.search).get("setup") : null;
    if (devStep !== null) set({ setupStep: Math.max(0, Math.min(17, Number(devStep) || 0)) });
    await measureStartup("library-enrichment", () => rescan(true));
@@ -524,16 +640,16 @@ index a222c22..3672430 100644
    void startupEmulationUpdate();
    // Andrea, 17 Dec: a newer Aster on GitHub is announced once, with a notice that opens Settings → Aster updates.
    if (isTauri || new URLSearchParams(location.search).has("asterUpdate")) setTimeout(() => void announceAsterUpdate().then((release) => {
-@@ -1442,7 +1444,7 @@ async function launchSelected(game: Game, origin?: ActivityOrigin, details = fal
+@@ -1464,7 +1466,7 @@ async function launchSelected(game: Game, origin?: ActivityOrigin, details = fal
    if (!game.installed) {
      if (get().installs[game.id]) return set({ detailsId: game.id });
      // Ask for the destination before starting a new download.
 -    if (game.managedInstall || game.source === "steam") return set({ detailsId: game.id, installAsk: { id: game.id, anyway: true } });
-+    if (game.managedInstall || game.source === "steam" || game.source === "hydra") return set({ detailsId: game.id, installAsk: { id: game.id, anyway: true } });
++    if (game.managedInstall || game.source === "steam" || (game.source === "hydra" && game.tags?.includes("aster-hydra-install"))) return set({ detailsId: game.id, installAsk: { id: game.id, anyway: true } });
      if (askStoreAccount(game)) return;
      if (externalInstall(game.source)) {
        toast(t("Opening {store} to install {name}", { store: sourceLabel(game), name: game.name }));
-@@ -2062,6 +2064,7 @@ export function askCancel(game: Game) {
+@@ -2084,6 +2086,7 @@ export function askCancel(game: Game) {
  }
  
  export async function cancelInstall(game: Game) {
@@ -542,7 +658,7 @@ index a222c22..3672430 100644
    if (!before || before.state === "canceling" || before.state === "done") return;
    if (removeQueuedStoreUpdate(game.id)) {
 diff --git a/src/views/Details.tsx b/src/views/Details.tsx
-index c0ffb1d..ccd78a9 100644
+index 8b41498..b281b1a 100644
 --- a/src/views/Details.tsx
 +++ b/src/views/Details.tsx
 @@ -1,3 +1,4 @@
@@ -550,20 +666,11 @@ index c0ffb1d..ccd78a9 100644
  import { useGameUpdate } from "../storeUpdates";
  import { startStoreUpdate } from "../store";
  import { howLongToBeatIcon, PlaytimeDialog, PlaytimeLabel, usePlaytime } from "../components/Playtime";
-@@ -300,7 +301,7 @@ function actionsFor(game: Game, running: boolean, install: InstallProgress | und
-   // Aster does not sell Steam games and never sends the player to the Steam window for it: no «Buy»
-   // button that could only answer with a notice. The page says so in a note under the buttons.
-   if (isStoreItem(game) && game.source === "steam") return [];
--  if (!game.installed && ["hydra", "kryoto", "ascendara"].includes(game.source)) {
-+  if (!game.installed && ["kryoto", "ascendara"].includes(game.source)) {
-     return [{ id: "play", label: t("Not installed") + " · " + sourceLabel(game), primary: true, icon: null,
-       run: () => toast("Install in " + sourceLabel(game) + " and refresh the library.", "warn") }];
-   }
-@@ -315,6 +316,19 @@ function actionsFor(game: Game, running: boolean, install: InstallProgress | und
+@@ -311,6 +312,19 @@ function actionsFor(game: Game, running: boolean, install: InstallProgress | und
        run: () => void api.openXboxStore(game.id.replace("msstore:", "")).catch((e) => toast(errorText(e), "warn")),
      }];
    }
-+  if (game.source === "hydra" && !game.installed) {
++  if (game.source === "hydra" && game.tags?.includes("aster-hydra-install") && !game.installed) {
 +    const open = () => useStore.setState({ installAsk: { id: game.id, anyway: true } });
 +    if (!install || install.errorCode === "hydra.ready") return [
 +      { id: "play", label: install ? "Finish installation" : t("Install"), primary: true, icon: install ? OPEN_ICON : DOWNLOAD, run: open }];
@@ -579,7 +686,16 @@ index c0ffb1d..ccd78a9 100644
    if (install) {
      const bar: Action = { id: "play", label: installLabel(install), primary: true, progress: install.total > 0 || (game.managedInstall && install.percent > 0) ? installBarPercent(install) : undefined,
        // A download of Aster's own that a crash or a closed Aster interrupted goes on where it was.
-@@ -1083,6 +1097,7 @@ export function Details() {
+@@ -639,7 +653,7 @@ export function Details() {
+       },
+     });
+   }
+-  if (game?.installed && !move && !(game.source === "steam" && install) && (game.managedInstall || game.source === "xbox" || game.source === "steam" || ["itch", "battlenet", "gog", "ea", "ubisoft"].includes(game.source) || throughLauncher(game.source)) && !running.some((r) => r.id === game.id)) {
++  if (game?.installed && !game.tags?.includes("aster-hydra-local") && !move && !(game.source === "steam" && install) && (game.managedInstall || game.source === "xbox" || game.source === "steam" || ["itch", "battlenet", "gog", "ea", "ubisoft"].includes(game.source) || throughLauncher(game.source)) && !running.some((r) => r.id === game.id)) {
+     actions.push({
+       id: "uninstall",
+       label: uninstalling ? t("Uninstalling…") : armed ? t("Press {button} again", { button: faceLabel("a") }) : t("Uninstall"),
+@@ -1080,6 +1094,7 @@ export function Details() {
          ) : (
            ((isCatalog(game) && offAccount) || (!isStoreItem(game) && !storeGame.asking && storeGame.offAccount)) && !install && <p className="details-note">{t("This game isn't on your Microsoft account. Without an active Game Pass or a purchase it won't start after downloading.")}</p>
          )}

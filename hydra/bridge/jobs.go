@@ -12,7 +12,10 @@ import (
 	"strings"
 )
 
-type request struct{ Action, ID, Key, Location, Program string }
+type request struct {
+	Action, ID, Key, Location, Program, Root, GameKey string
+	Sources                                           []string
+}
 type job struct {
 	ID, Key, Folder, Tag, Program, Ready string
 	Total                                int64
@@ -104,7 +107,7 @@ func handle(ctx context.Context, q request, report notify) (any, error) {
 		if j.Ready != "" && j.Program == "" {
 			return map[string]string{"Ready": j.Ready}, nil
 		}
-		return sourceOptions(id)
+		return sourceOptions(id, q)
 	case "register":
 		if j.Ready == "" || !playable(q.Program) || strings.EqualFold(q.Program, filepath.Join(j.Folder, "setup.exe")) {
 			return nil, errors.New("Choose the installed game executable, not the installer.")
@@ -145,7 +148,7 @@ func handle(ctx context.Context, q request, report notify) (any, error) {
 		return nil, errors.New("Cancel the previous download before changing sources.")
 	}
 	if !j.Complete {
-		choices, e := sourceOptions(id)
+		choices, e := sourceOptions(id, q)
 		if e != nil {
 			return nil, e
 		}
@@ -187,7 +190,7 @@ func handle(ctx context.Context, q request, report notify) (any, error) {
 	return j.Ready, nil
 }
 func installer() {
-	in := bufio.NewReader(io.LimitReader(os.Stdin, 65536))
+	in := bufio.NewReader(io.LimitReader(os.Stdin, 1<<20))
 	msg, e := in.ReadBytes('\n')
 	var q request
 	if e != nil || json.Unmarshal(msg, &q) != nil {

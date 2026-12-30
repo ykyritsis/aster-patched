@@ -1,8 +1,8 @@
-# Inside Aster Patched
+# Aster Patched 1.3.5 archive
 
 [Back to installation](../README.md)
 
-These screenshots show the patched Aster interface in browser demo mode. The games, launcher assignments, playtime, scores and achievements are sample data. Your library depends on what each launcher saves locally.
+These older demo screenshots show library features that are now built into Aster 1.4.0. The games, launcher assignments, playtime, scores and achievements are sample data. Your library depends on what each launcher saves locally.
 
 ## Hydra Neo
 

@@ -4,8 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
-	"github.com/syndtr/goleveldb/leveldb"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -45,18 +46,7 @@ func TestFullHydraInstall(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HYDRA_USER_DATA", root)
 	t.Setenv("LOCALAPPDATA", root)
-	db, e := leveldb.OpenFile(filepath.Join(root, "hydra-db"), nil)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer db.Close()
-	g := game{Title: "Test", Shop: "steam", ObjectID: "42"}
-	if e = db.Put([]byte("!games!steam:42"), raw(g), nil); e != nil {
-		t.Fatal(e)
-	}
-	if e = db.Put([]byte("!downloadSources!a-b"), raw(map[string]string{"id": "a-b"}), nil); e != nil {
-		t.Fatal(e)
-	}
+	var e error
 	folder := filepath.Join(root, "download-sources")
 	if e = os.Mkdir(folder, 0700); e != nil {
 		t.Fatal(e)
@@ -67,15 +57,16 @@ func TestFullHydraInstall(t *testing.T) {
 	if e = os.WriteFile(filepath.Join(folder, "a_b.index"), index, 0600); e != nil {
 		t.Fatal(e)
 	}
-	id := identity(linkFor(g))
-	c, e := sourceOptions(id)
+	id := fmt.Sprintf("hydraneo-%x", sha256.Sum256([]byte("hydralauncher://run?shop=steam&objectId=42")))
+	q := request{Root: root, GameKey: "steam:42", Sources: []string{"a-b"}, ID: "hydra:" + id, Action: "download", Location: root}
+	c, e := sourceOptions(id, q)
 	if e != nil || len(c.Options) != 2 || c.Options[0].Host != "example.com" || c.Options[1].Reason == "" || bytes.Contains(raw(c), []byte("secret")) {
 		t.Fatal(c, e)
 	}
 	old := client
 	defer func() { client = old }()
 	client = &http.Client{Transport: fixtureTransport(func(r *http.Request) (*http.Response, error) { return reply(200, portable(t, "bin/test.exe")), nil })}
-	q := request{ID: "hydra:" + id, Action: "download", Key: c.Options[0].Key, Location: root}
+	q.Key = c.Options[0].Key
 	run := func() (any, error) { return handle(context.Background(), q, func(progress) {}) }
 	dest, e := run()
 	if e != nil {
@@ -89,8 +80,8 @@ func TestFullHydraInstall(t *testing.T) {
 	if _, e = run(); e != nil || loadJob(id).Program != q.Program {
 		t.Fatal(e)
 	}
-	if data, e := db.Get([]byte("!games!steam:42"), nil); e != nil || !bytes.Equal(data, raw(g)) {
-		t.Fatal("Hydra data changed")
+	if data, err := os.ReadFile(filepath.Join(folder, "a_b.index")); err != nil || !bytes.Equal(data, index) {
+		t.Fatal("source index changed")
 	}
 	q.Action = "cancel"
 	if _, e = run(); e == nil || !regular(q.Program) {
@@ -100,7 +91,7 @@ func TestFullHydraInstall(t *testing.T) {
 func TestResumeAndCancel(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("LOCALAPPDATA", root)
-	id := identity("game")
+	id := "hydraneo-" + strings.Repeat("1", 64)
 	folder, e := os.MkdirTemp(root, "Aster-"+id[9:19]+"-")
 	if e != nil {
 		t.Fatal(e)

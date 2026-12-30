@@ -13,8 +13,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-
-	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 // Read the per-game slices of Hydra's local .index files. Do not download
@@ -31,13 +29,6 @@ type option struct {
 type catalog struct {
 	Options         []option
 	Sources, Failed int
-}
-
-func profileRoot() string {
-	if p := os.Getenv("HYDRA_USER_DATA"); p != "" {
-		return p
-	}
-	return filepath.Join(os.Getenv("APPDATA"), "hydralauncher-native")
 }
 
 var pixelFile = regexp.MustCompile("^/u/([a-zA-Z0-9_-]+)$")
@@ -67,34 +58,13 @@ func resolveLink(u *url.URL) (string, string) {
 
 var indexName = regexp.MustCompile("[^A-Za-z0-9]")
 
-func sourceOptions(id string) (catalog, error) {
+func sourceOptions(id string, q request) (catalog, error) {
 	result := catalog{Options: []option{}}
-	root := profileRoot()
-	if !local(root) {
-		return result, errors.New("Hydra profile unavailable")
+	root, key := q.Root, q.GameKey
+	if !local(root) || key == "" {
+		return result, errors.New("Hydra source information unavailable")
 	}
-	db, e := openLibrary(filepath.Join(root, "hydra-db"))
-	if e != nil {
-		return result, errors.New("Cannot read Hydra. Close it and retry.")
-	}
-	defer db.Close()
-	games := db.NewIterator(util.BytesPrefix([]byte("!games!")), nil)
-	key := ""
-	for games.Next() {
-		var g game
-		if json.Unmarshal(games.Value(), &g) == nil && !g.IsDeleted && !g.IsConcealed && identity(linkFor(g)) == id && string(games.Key()) == "!games!"+g.Shop+":"+g.ObjectID {
-			key = g.Shop + ":" + g.ObjectID
-			break
-		}
-	}
-	games.Release()
-	if key == "" {
-		return result, errors.New("Game is no longer in the Hydra library")
-	}
-	it := db.NewIterator(util.BytesPrefix([]byte("!downloadSources!")), nil)
-	defer it.Release()
-	for it.Next() {
-		sid := strings.TrimPrefix(string(it.Key()), "!downloadSources!")
+	for _, sid := range q.Sources {
 		if sid == "" || len(sid) > 240 {
 			continue
 		}
@@ -145,7 +115,7 @@ func sourceOptions(id string) (catalog, error) {
 		}
 		return a.Date > b.Date
 	})
-	return result, it.Error()
+	return result, nil
 }
 func readIndex(path, key string) (string, []release, error) {
 	f, e := os.Open(path)

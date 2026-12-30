@@ -1,9 +1,7 @@
-# Launcher marks
+# Credits
 
-The icons identify the corresponding third-party software. No endorsement is implied.
+Based on Aster by LoZazaMastro, https://github.com/LoZazaMastro/Aster
 
-- [Kryoto Desktop](https://github.com/Kryoto-Dev/kryoto-desktop/blob/e84b1cc7628482d0f8ca417ea5968dffd67efd7e/src-tauri/icons/32x32.png) · [MIT](hydra/licenses/Kryoto.txt)
-- [Ascendara](https://github.com/Ascendara/ascendara/blob/857a7f8377499a9adc1ff10ccb839fd54ddd8dbb/readme/logo/png/ascendara_64x.png) · [MIT](hydra/licenses/Ascendara.txt)
-- [Hydra](https://github.com/hydralauncher/hydra/blob/a8a66769c04146477cacfb06bc83c79cb8e47403/crates/hydra-gpui/assets/icons/hydra-logo.svg) · [Project terms](hydra/licenses/Hydra.txt)
+This is an unofficial modification of [Aster 1.4.0](https://github.com/LoZazaMastro/Aster/tree/1.4.0). See [NOTICE.md](NOTICE.md), [LICENSE](LICENSE) and the [upstream credits](https://github.com/LoZazaMastro/Aster/blob/1.4.0/CREDITS.md).
 
-The reader includes Go, x/sys, goleveldb and Snappy. Their notices are in [licenses](hydra/licenses).
+The AsterHydra transfer helper includes [Go](hydra/licenses/Go.txt) and [x/sys](hydra/licenses/x-sys.txt). The separate optional exporter targets [Hydra](https://github.com/hydralauncher/hydra/tree/a8a66769c04146477cacfb06bc83c79cb8e47403) under its [project terms](hydra/licenses/Hydra.txt).

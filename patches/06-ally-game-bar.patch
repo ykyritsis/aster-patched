@@ -27,10 +27,10 @@ index 5bcc9e6..171d856 100644
  #[tauri::command]
  pub(crate) async fn handheld_status() -> Option<Status> {
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index fe1d510..fc29630 100644
+index c1d138a..9da0029 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -4540,6 +4540,8 @@ pub fn run() {
+@@ -4681,6 +4681,8 @@ pub fn run() {
              power_settings::power_settings_set_plan,
              power_settings::power_settings_set_boost,
              power_settings::power_settings_set_profile,
@@ -40,32 +40,32 @@ index fe1d510..fc29630 100644
              handheld::handheld_set_limit,
              handheld::handheld_set_charge,
 diff --git a/src/components/ControlCenterWidgets.tsx b/src/components/ControlCenterWidgets.tsx
-index 4aea1ac..6a372a8 100644
+index bbef421..5c0b7be 100644
 --- a/src/components/ControlCenterWidgets.tsx
 +++ b/src/components/ControlCenterWidgets.tsx
-@@ -150,7 +150,7 @@ export function WidgetPageContent({ id, back, leave, device, quickPage, article,
+@@ -154,7 +154,7 @@ export function WidgetPageContent({ id, back, leave, device, quickPage, article,
      case "weather": return <WeatherWidget back={back} priority={CENTER_PRIORITY + 1} />;
      case "news": return <NewsWidget back={back} initialArticle={article} />;
      case "music": return <ControlCenterMusic back={back} leave={leave} active priority={CENTER_PRIORITY + 1} />;
 -    case "audio": return <QuickSettingsWidget back={back} device={device} openApp={(app) => openWidgetApp(app, appRunning(app), leave)} initialPage={quickPage} priority={CENTER_PRIORITY + 1} />;
 +    case "audio": return <QuickSettingsWidget leave={leave} back={back} device={device} openApp={(app) => openWidgetApp(app, appRunning(app), leave)} initialPage={quickPage} priority={CENTER_PRIORITY + 1} />;
      case "lossless": return <LosslessWidget back={back} priority={CENTER_PRIORITY + 1} />;
+     case "opensense": return <OpenSenseWidget back={back} priority={CENTER_PRIORITY + 1} />;
      case "apps": return <AppsWidget back={back} leave={leave} />;
-   }
-@@ -184,7 +184,7 @@ export function WidgetPreview({ id, active, inside, onPaged, leave, expand, open
+@@ -188,7 +188,7 @@ export function WidgetPreview({ id, active, inside, onPaged, leave, expand, open
+     case "activity": return <GameSessionPreview selected={recentId} select={selectRecent} open={openRecent} inside={inside} onPaged={onPaged} />;
      case "notifications": return <NotificationPreview />;
-     case "steamFriends": return <SteamFriendsPreview active={active} leave={leave} expand={expand} />;
-     case "discord": return <DiscordPreview active={active} leave={leave} expand={expand} />;
+     case "friends": return <FriendsPreview active={active} leave={leave} expand={expand} />;
 -    case "audio": return <QuickSettingsPreview active={active} device={device} openPage={openQuickPage} openApp={(app) => openWidgetApp(app, appRunning(app), leave)} priority={CENTER_PRIORITY + 1} />;
 +    case "audio": return <QuickSettingsPreview leave={leave} active={active} device={device} openPage={openQuickPage} openApp={(app) => openWidgetApp(app, appRunning(app), leave)} priority={CENTER_PRIORITY + 1} />;
      case "lossless": return <LosslessPreview active={active} priority={CENTER_PRIORITY + 1} />;
+     case "opensense": return <OpenSensePreview />;
      case "apps": return <AppsPreview leave={leave} />;
-   }
 diff --git a/src/components/QuickSettingsControls.tsx b/src/components/QuickSettingsControls.tsx
-index a2048c9..fb2c3de 100644
+index bdea81c..3543820 100644
 --- a/src/components/QuickSettingsControls.tsx
 +++ b/src/components/QuickSettingsControls.tsx
-@@ -108,12 +108,12 @@ function deviceLevel(channel: Channel, label: string, icon: string, value: numbe
+@@ -109,12 +109,12 @@ function deviceLevel(channel: Channel, label: string, icon: string, value: numbe
  }
  
  function useOptions({ quick, audio, selectAudio, selectSpatialAudio, setLevel }: QuickDevice, openPage: (page: QuickPage) => void,
@@ -80,7 +80,16 @@ index a2048c9..fb2c3de 100644
    const radeon = useRadeonControls(details || savedPins.some((id) => id.startsWith("amd:")));
    const nvidia = useNvidiaControls(details || savedPins.some((id) => id.startsWith("nvidia:")));
    const hdr = display.hdr;
-@@ -373,7 +373,7 @@ function PrimePins() {
+@@ -180,7 +180,7 @@ const LISTENING = { hidden: false, defaultView: null, addEventListener() {}, rem
+ export function useEveryControl() {
+   const display = useDisplayControls(isTauri);
+   const device = useDeviceControls(isTauri, true, LISTENING);
+-  const options = useOptions(device, () => {}, () => {}, display, true);
++  const options = useOptions(device, () => {}, () => {}, action => action(), display, true);
+   const lossless = useLosslessTiles(true);
+   return { controls: [...Object.values(options).flat(), ...lossless], keep: display.finish };
+ }
+@@ -388,7 +388,7 @@ function PrimePins() {
    const saved = usePins();
    const display = useDisplayControls(saved.some(id => displayPins.has(id)));
    const device = useDeviceControls(true, saved.some(id => ["audio-output", "audio-input", "microphone", "spatial-audio"].includes(id)));
@@ -89,7 +98,7 @@ index a2048c9..fb2c3de 100644
    usePinFaces(saved, options);
    return null;
  }
-@@ -395,13 +395,13 @@ export function QuickSettingsPrimer({ open }: { open: boolean }) {
+@@ -410,13 +410,13 @@ export function QuickSettingsPrimer({ open }: { open: boolean }) {
    return reading && !open ? <PrimePins /> : null;
  }
  
@@ -106,7 +115,7 @@ index a2048c9..fb2c3de 100644
    const [editing, setEditing] = useState<string | null>(null);
    const [draft, setDraft] = useState<string[] | null>(null);
    const [moving, setMoving] = useState<string | null>(null);
-@@ -589,9 +589,9 @@ export function LosslessWidget({ back, priority }: { back: () => void; priority:
+@@ -604,9 +604,9 @@ export function LosslessWidget({ back, priority }: { back: () => void; priority:
    </section></div>;
  }
  
@@ -118,7 +127,7 @@ index a2048c9..fb2c3de 100644
    priority: number;
    device: QuickDevice;
    initialPage?: QuickPage | null;
-@@ -604,7 +604,7 @@ export function QuickSettingsWidget({ back, priority, device, openApp, initialPa
+@@ -619,7 +619,7 @@ export function QuickSettingsWidget({ back, priority, device, openApp, initialPa
    const [status, setStatus] = useState("");
    const pins = usePins();
    const display = useDisplayControls(isTauri && !page);
@@ -128,10 +137,10 @@ index a2048c9..fb2c3de 100644
    const board = useRef<HTMLDivElement>(null);
    const choices = useQuickChoice(options[group], board, priority, !page);
 diff --git a/src/components/SettingsShortcutIcon.tsx b/src/components/SettingsShortcutIcon.tsx
-index ea5a995..4ac740c 100644
+index cca874d..c7359a3 100644
 --- a/src/components/SettingsShortcutIcon.tsx
 +++ b/src/components/SettingsShortcutIcon.tsx
-@@ -158,6 +158,7 @@ const settingsIcons: Record<string, string> = {
+@@ -160,6 +160,7 @@ const settingsIcons: Record<string, string> = {
    "power-boost": "bolt",
    "power-downloads": "moon-off",
    "handheld:power": "gauge",
@@ -190,10 +199,10 @@ index d382343..cc8a666 100644
 +  }
 +});
 diff --git a/src/useHandheldControls.ts b/src/useHandheldControls.ts
-index 04d2441..9d8c5ef 100644
+index 6d49228..8cf8fcb 100644
 --- a/src/useHandheldControls.ts
 +++ b/src/useHandheldControls.ts
-@@ -29,7 +29,7 @@ export const isHandheldControl = (id: string) => id.startsWith("handheld:");
+@@ -30,7 +30,7 @@ export const isHandheldControl = (id: string) => id.startsWith("handheld:");
  let absent = false;
  
  /** The power limit and the battery protection of a handheld PC, and its maker's own programs. Empty anywhere else. */
@@ -202,7 +211,7 @@ index 04d2441..9d8c5ef 100644
    const games = useStore((state) => state.games);
    const [status, setStatus] = useState<Status | null>(null);
    const [draft, setDraft] = useState<number | null>(null);
-@@ -93,9 +93,26 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -94,9 +94,26 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
      };
    }, [active]);
  

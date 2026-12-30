@@ -13,8 +13,8 @@ if ([int](node.exe -p 'parseInt(process.versions.node)') -lt 24) { throw 'Use No
 if ((rustc.exe -vV) -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Use the x64 MSVC Rust toolchain.' }
 $root = Split-Path $PSScriptRoot
 $work = Join-Path $root 'local-build'
-$rev = 'a25a29ad6805d742bb5235651ebdebfc8dd390c8'
-$patches = 'all-in-one.patch','04-achievements-and-selection.patch','05-imported-sync.patch','06-ally-game-bar.patch','07-hydra-install.patch' | ForEach-Object { Join-Path $root "patches/$_" }
+$rev = 'f452b5703689ad9f461e12cdbff5f66e0a17eb35'
+$patches = '00-selection.patch','06-ally-game-bar.patch','07-hydra-install.patch' | ForEach-Object { Join-Path $root "patches/$_" }
 $key = ($patches | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash.Substring(0,16) }) -join '-'
 $src = Join-Path $work "src-$($rev.Substring(0,10))-$key"
 $env:CARGO_TARGET_DIR = Join-Path $work 'target'
@@ -22,7 +22,7 @@ $env:CARGO_PROFILE_RELEASE_LTO = 'false'
 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
 $env:TAURI_CONFIG = '{"bundle":{"resources":[]}}'
 $exe = Join-Path $env:CARGO_TARGET_DIR 'release/aster.exe'
-$reader = Join-Path $work 'AsterLibraries.exe'
+$reader = Join-Path $work 'AsterHydra.exe'
 $stamp = Join-Path $src '.built-sha256'
 $out = Join-Path $work (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
 Write-Host "Building locally under $work. Git, npm, Cargo and Go may download dependencies."
@@ -59,7 +59,7 @@ if ((Test-Path -LiteralPath $stamp) -and (Test-Path -LiteralPath $exe) -and
 }
 $package = Join-Path $out 'package'
 & (Join-Path $PSScriptRoot 'package.ps1') -Aster $exe -Reader $reader -OutDir $package
-$zip = Join-Path $out 'Aster-patched-1.3.5.zip'
+$zip = Join-Path $out 'Aster-patched-1.4.0.zip'
 [IO.Compression.ZipFile]::CreateFromDirectory($package,$zip)
 Write-Host "Ready: $zip"
 Write-Host 'SHA-256:' (Get-FileHash -LiteralPath $zip).Hash
