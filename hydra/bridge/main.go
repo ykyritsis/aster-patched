@@ -414,6 +414,10 @@ func run() error {
 	return nil
 }
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--hydra-install" {
+		installer()
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "--scan" {
 		if err := scan(os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, err)

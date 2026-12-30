@@ -14,7 +14,7 @@ if ((rustc.exe -vV) -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Use th
 $root = Split-Path $PSScriptRoot
 $work = Join-Path $root 'local-build'
 $rev = 'a25a29ad6805d742bb5235651ebdebfc8dd390c8'
-$patches = 'all-in-one.patch','04-achievements-and-selection.patch','05-imported-sync.patch','06-ally-game-bar.patch' | ForEach-Object { Join-Path $root "patches/$_" }
+$patches = 'all-in-one.patch','04-achievements-and-selection.patch','05-imported-sync.patch','06-ally-game-bar.patch','07-hydra-install.patch' | ForEach-Object { Join-Path $root "patches/$_" }
 $key = ($patches | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash.Substring(0,16) }) -join '-'
 $src = Join-Path $work "src-$($rev.Substring(0,10))-$key"
 $env:CARGO_TARGET_DIR = Join-Path $work 'target'

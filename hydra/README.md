@@ -4,6 +4,10 @@ Aster calls AsterLibraries.exe with --scan and one source name. Scans print JSON
 
 The original standalone importer is still available by opening the helper without arguments. It modifies user.json only after confirmation and creates a backup. Use it only for stock Aster. If you previously imported custom Hydra games, the native source takes priority over entries with the same ID. Option 2 removes legacy imports while both launchers are closed.
 
+## Aster-managed installs
+
+Patch 07 uses the same helper with `--hydra-install`. It reads a single request from Aster over stdin, sends progress over stdout, and exits after the operation. Scanning remains read-only. Downloads and local program selections are separate from Hydra. See [Hydra downloads](../docs/guide.md#hydra-downloads).
+
 ## Optional named achievements
 
 When local Steam definitions and matching saves are unavailable, Hydra may keep the complete list only in memory. To export those, build a separate copy of [Hydra at a8a6676](https://github.com/hydralauncher/hydra/tree/a8a66769c04146477cacfb06bc83c79cb8e47403) with the patch below. Follow [Hydra’s development instructions](https://github.com/hydralauncher/hydra/blob/a8a66769c04146477cacfb06bc83c79cb8e47403/docs/development.md).

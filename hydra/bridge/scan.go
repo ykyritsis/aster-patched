@@ -43,11 +43,21 @@ func scan(provider string) error {
 			return err
 		}
 		for _, g := range gs {
+			localGame := false
+			if g.ExecutablePath == "" {
+				if j := loadJob(identity(linkFor(g))); playable(j.Program) {
+					g.ExecutablePath = j.Program
+					localGame = true
+				}
+			}
 			if g.Shop == "steam" && len(summarize(g).List) == 0 {
 				g.List = localAchievements(g.ObjectID, g.ExecutablePath, nil, nil, true)
 			}
 			link := linkFor(g)
 			row := entry{ID: identity(link), Name: g.Title, URL: link, Exe: g.ExecutablePath, Cover: g.Cover, Hero: g.Hero, Logo: g.Logo, Icon: g.Icon, Last: timestamp(g.LastPlayed), stats: summarize(g)}
+			if localGame {
+				row.URL = ""
+			}
 			if g.Shop == "steam" {
 				row.App = appID(g.ObjectID)
 			}

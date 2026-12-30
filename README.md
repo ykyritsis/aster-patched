@@ -33,6 +33,10 @@
 
 All four integrations show achievement progress when the launcher saves it locally. Some games only have counts.
 
+## Install Hydra games in Aster
+
+**Source build only.** [Build on Windows](docs/guide.md#build-on-your-windows-pc) and select **1** or **A**. Open an uninstalled Hydra game, choose **Install**, then pick a source and folder. Aster handles supported direct HTTPS downloads and ZIP extraction. [Supported files and setup steps](docs/guide.md#hydra-downloads).
+
 ## Xbox Game Bar on Ally
 
 [Build on Windows](docs/guide.md#build-on-your-windows-pc) and choose **6** or **A** in the generated installer. On ROG Ally and ROG Xbox Ally models, open **Quick Settings → Performance → Xbox Game Bar** to send **Win + G**. You can pin it for quicker access. Release 7.1 doesn't include this shortcut.

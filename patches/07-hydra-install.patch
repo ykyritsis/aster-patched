@@ -1,0 +1,589 @@
+diff --git a/src-tauri/src/hydra_install.rs b/src-tauri/src/hydra_install.rs
+new file mode 100644
+index 0000000..4d5c829
+--- /dev/null
++++ b/src-tauri/src/hydra_install.rs
+@@ -0,0 +1,66 @@
++// Only the bundled library helper sees source URLs. Close its stdin to interrupt
++// a transfer. Closing Aster also closes the pipe, leaving a resumable partial.
++use serde_json::Value;
++use std::io::{BufRead, BufReader, Write};
++use std::process::{ChildStdin, Command, Stdio};
++use std::sync::Mutex;
++
++static ACTIVE: Mutex<Option<(String, ChildStdin)>> = Mutex::new(None);
++
++#[tauri::command]
++pub(crate) async fn hydra_install(window: tauri::Window, request: Value, events: tauri::ipc::Channel<Value>) -> Result<Value, String> {
++    if window.label() != "main" || !crate::library::selected("hydra") {
++        return Err("Hydra integration is unavailable".into());
++    }
++    tauri::async_runtime::spawn_blocking(move || run(request, events))
++        .await.map_err(|_| "Hydra transfer worker stopped".to_string())?
++}
++
++fn run(request: Value, events: tauri::ipc::Channel<Value>) -> Result<Value, String> {
++    let action = request["Action"].as_str().ok_or("Missing operation")?;
++    let id = request["ID"].as_str().ok_or("Missing game")?;
++    if !id.starts_with("hydra:hydraneo-") { return Err("Invalid game".into()); }
++    let mut active = ACTIVE.lock().map_err(|_| "Download unavailable")?;
++    if action == "stop" {
++        if let Some((running, pipe)) = active.as_mut() {
++            if running == id { let _ = pipe.write_all(b"stop"); }
++        }
++        return Ok(Value::Null);
++    }
++    if active.as_ref().is_some_and(|(running, _)| running == id || action == "download") {
++        return Err("Transfer already active".into());
++    }
++    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("AsterLibraries.exe");
++    let mut command = Command::new(exe);
++    #[cfg(windows)]
++    {
++        use std::os::windows::process::CommandExt;
++        command.creation_flags(0x08000000);
++    }
++    let mut child = command.arg("--hydra-install").stdin(Stdio::piped()).stdout(Stdio::piped())
++        .spawn().map_err(|e| e.to_string())?;
++    let mut input = child.stdin.take().ok_or("Missing helper input")?;
++    writeln!(input, "{request}").map_err(|e| e.to_string())?;
++    if action == "download" { *active = Some((id.to_owned(), input)); }
++    drop(active);
++    let mut result = Err("Aster's library helper stopped unexpectedly".to_string());
++    if let Some(output) = child.stdout.take() {
++        for line in BufReader::new(output).lines().map_while(Result::ok) {
++            let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
++            if let Some(error) = msg["Error"].as_str() { result = Err(error.to_string()); }
++            else if let Some(value) = msg.get("Result") { result = Ok(value.clone()); }
++            else if msg["State"].is_string() { let _ = events.send(msg); }
++        }
++    }
++    let _ = child.wait();
++    if action == "download" { *ACTIVE.lock().map_err(|_| "Download unavailable")? = None; }
++    if action == "folder" {
++        let path = result.as_ref().ok().and_then(Value::as_str).ok_or("No download folder")?;
++        if !std::path::Path::new(path).is_absolute() || !std::path::Path::new(path).is_dir() {
++            return Err("Download folder unavailable".into());
++        }
++        let explorer = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows is unavailable")?).join("explorer.exe");
++        Command::new(explorer).arg(path).spawn().map_err(|e| e.to_string())?;
++    }
++    result
++}
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index fc29630..c774d1a 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -251,6 +251,7 @@ mod steam_dialog_uia;
+ #[cfg(windows)]
+ mod xenia_prompt;
+ mod library;
++mod hydra_install;
+ mod log;
+ mod failure;
+ mod model;
+@@ -4540,6 +4541,7 @@ pub fn run() {
+             power_settings::power_settings_set_plan,
+             power_settings::power_settings_set_boost,
+             power_settings::power_settings_set_profile,
++            hydra_install::hydra_install,
+             handheld::ally_game_bar_available,
+             handheld::open_ally_game_bar,
+             handheld::handheld_status,
+diff --git a/src-tauri/src/library/companions.rs b/src-tauri/src/library/companions.rs
+index 5dcf953..a85eb2b 100644
+--- a/src-tauri/src/library/companions.rs
++++ b/src-tauri/src/library/companions.rs
+@@ -68,6 +68,8 @@ fn read(source: &'static str) -> Result<Scan, &'static str> {
+         let target = Path::new(&row.exe);
+         let valid = target.is_absolute() && target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+         let launch = match source {
++            "hydra" if row.url.is_empty() && valid && row.installed && target.is_file() => Launch::Exe {
++                path: row.exe.clone(), args: vec![], cwd: target.parent().map(|p| p.to_string_lossy().into_owned()) },
+             "hydra" if row.url.starts_with("hydralauncher://run?shop=") => Launch::Uri { uri: row.url },
+             "kryoto" if row.url == format!("kryoto://library/{}", row.id) => Launch::Uri { uri: row.url },
+             "ascendara" if valid => {
+diff --git a/src/activityRows.ts b/src/activityRows.ts
+index 8ea9e3d..df3fcac 100644
+--- a/src/activityRows.ts
++++ b/src/activityRows.ts
+@@ -1,3 +1,4 @@
++import { resumeHydra, stopHydra } from "./hydraInstall";
+ import { useEffect, useReducer } from "react";
+ import { activityProgress, steamGameplayHold, useActivityTransfers, type ActivityRow, type ActivityState } from "./activityTransfers";
+ import { batchRoutes, cancelBatch, useBatchQueue } from "./backgroundBatches";
+@@ -35,7 +36,7 @@ export function useActivityRows(): ActivityRow[] {
+     if (!state) continue;
+     const game = gameById(install.id);
+     const source = game?.source ?? install.id.split(":", 1)[0];
+-    const handlesCancel = game && source !== "steam" && (game.managedInstall || source === "xbox" || install.id.startsWith("gamepass:"));
++    const handlesCancel = game && source !== "steam" && (source === "hydra" || game.managedInstall || source === "xbox" || install.id.startsWith("gamepass:"));
+     const canStopWaiting = game && canStopLauncherWait(game, install);
+     const openClient = () => openInstallClient(install.id).catch((error) => toast(errorText(error), "warn"));
+     const openGame = () => useStore.setState({ detailsId: install.id, overlay: null });
+@@ -44,7 +45,7 @@ export function useActivityRows(): ActivityRow[] {
+     // progress visible without inferring why it stopped or losing its position.
+     const interrupted = source === "steam" && install.state === "pending"
+       && install.downloaded > 0 && install.downloaded < install.total;
+-    const applying = source === "steam" && install.state === "installing" && installBarPercent(install) !== undefined;
++    const applying = (source === "steam" || source === "hydra") && install.state === "installing" && installBarPercent(install) !== undefined;
+     const playing = !complete && source === "steam" && running.some((r) =>
+       r.detected && r.id !== install.id && r.id.startsWith("steam:"));
+     const hold = steamGameplayHold(install, playing, now, idleAfter);
+@@ -54,7 +55,7 @@ export function useActivityRows(): ActivityRow[] {
+     rows.push({
+       id: `install:${install.id}`, kind: "install", gameId: game?.id, state,
+       icon: "install-start", image: game?.art.squareCover?.[0] ?? game?.art.cover[0],
+-      title: game?.name ?? t("Install"), secondary: hold === "paused" ? t("Paused while a game is running")
++      title: game?.name ?? t("Install"), secondary: install.errorCode === "hydra.ready" ? t("Choose the program") : hold === "paused" ? t("Paused while a game is running")
+         : hold === "idle" ? t("No progress while a game is running")
+         : waitingForUpdate && !install.queuePosition ? t("Update queued") : (game && launcherInstallStatus(game, install)) ?? installLabel(install),
+       // No speed while the store checks files or waits to try again: nothing is coming down.
+@@ -63,8 +64,10 @@ export function useActivityRows(): ActivityRow[] {
+       progress: (state === "queued" && !interrupted) || (state === "processing" && !applying) ? undefined : activityProgress(install.downloaded, install.total, "bytes")
+         ?? (install.percent > 0 ? activityProgress(install.percent, 100, "percent") : undefined),
+       open: game || source === "steam" ? openGame : openClient,
+-      resume: source === "steam" && install.steamControls && install.state === "paused" ? () => resumeSteamTransfer(install.id) : undefined,
+-      action: source === "steam" ? (install.steamControls && state === "running"
++      resume: source === "hydra" && state === "paused" ? (install.errorCode === "hydra.ready" ? openGame : () => resumeHydra(install.id))
++        : source === "steam" && install.steamControls && install.state === "paused" ? () => resumeSteamTransfer(install.id) : undefined,
++      action: source === "hydra" && state === "running" ? { kind: "pause", run: () => stopHydra(install.id) }
++        : install.errorCode === "hydra.ready" ? undefined : source === "steam" ? (install.steamControls && state === "running"
+         ? { kind: "pause", run: () => pauseSteamTransfer(install.id) } : undefined)
+         : state === "stopping" ? undefined : canStopWaiting ? {
+         kind: "cancel", run: () => cancelInstall(game), confirmation: stopLauncherWaitPrompt(game.source),
+diff --git a/src/components/StoreInstallDialog.tsx b/src/components/StoreInstallDialog.tsx
+index 44f9099..f1592ad 100644
+--- a/src/components/StoreInstallDialog.tsx
++++ b/src/components/StoreInstallDialog.tsx
+@@ -1,3 +1,4 @@
++import { stopHydra, hydraOptions, queueHydra, showHydraFolder, registerHydra, type Catalog } from "../hydraInstall";
+ import { useSurfaceDialog } from "../surface";
+ import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
+ import { activityOrigin, type ActivityOrigin } from "../activityFlights";
+@@ -18,6 +19,7 @@ import { languageNames } from "../gameLanguages";
+ import { FolderPicker } from "./FolderPicker";
+ import { HintBar } from "./Hints";
+ import { Img } from "./Img";
++import { SourceIcon } from "./Glyph";
+ import { PanelList, type PanelRow } from "./PanelList";
+ import { SettingsShortcutIcon } from "./SettingsShortcutIcon";
+ import "./action-confirmation.css";
+@@ -33,6 +35,14 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+   const present = useIsPresent();
+   const gogPortrait = useGogCover(game, { enabled: present });
+   const reduced = useReducedMotion();
++  const [catalog, setCatalog] = useState<Catalog>();
++  const [key, select] = useState("");
++  const choices = catalog?.Options?.filter(o => !o.Reason) ?? [];
++  const selected = choices.find(o => o.Key === key);
++  const showSources = (result: Catalog) => {
++    setCatalog(result);
++    select(result.Options?.find(o => !o.Reason)?.Key ?? "");
++  };
+   const xbox = game.source === "xbox";
+   const [options, setOptions] = useState<StoreInstallOptions>();
+   const [location, setLocation] = useState("");
+@@ -57,6 +67,16 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+ 
+   useEffect(() => {
+     let live = true;
++    if (game.source === "hydra") {
++      void hydraOptions(game.id).then(result => {
++        if (!live || settled.current) return;
++        showSources(result);
++        const path = useStore.getState().settings?.aster?.installFolder ?? "";
++        setOptions({ languages: [], location: path, downloadsLanguage: false });
++        if (path) choose(path);
++      }, error => { if (live) { toast(errorText(error), "warn"); close(); } });
++      return () => { live = false; freeRequest.current += 1; };
++    }
+     if (xbox) {
+       void api.xboxInstallVolumes(game.id).then(result => {
+         if (!live || settled.current) return;
+@@ -93,13 +113,14 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+   };
+   const name = languageNames(options?.languages ?? []);
+   const needed = (language ? options?.sizeByLanguage?.[language] : undefined) ?? options?.sizeBytes ?? null;
++  const hydra = game.source === "hydra";
+   // Credit only the same destination. Steam checks its own requirement again when the game reaches the head of the queue.
+   const partial = location === options?.location ? Math.min(options?.partialBytes ?? 0, needed ?? 0) : 0;
+   const room = free != null ? free + partial : null;
+   const minimum = !needed ? 1 : options?.steamLibraries ? needed + 1 : needed + Math.floor(needed / 50) + 256 * 1024 ** 2;
+   const short = room != null && room < minimum;
+   const volume = volumes?.find(item => item.id === volumeId);
+-  const canInstall = xbox ? !!volume : !!options && !short && free !== undefined;
++  const canInstall = hydra ? !!selected && !!location && free !== undefined && !short : xbox ? !!volume : !!options && !short && free !== undefined;
+   const loading = xbox ? !volumes && !volumeError : !options;
+   const install = () => {
+     if (!canInstall) return;
+@@ -114,12 +135,25 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+       const settings = useStore.getState().settings;
+       if (!options?.steamLibraries && settings && settings.aster?.installFolder !== location) void saveSettings({ aster: { ...settings.aster, installFolder: location } });
+       onClose();
++      if (hydra) return queueHydra(game.id, key, location);
+       onInstall({ location, language: language ?? undefined }, origin);
+     });
+   };
+-  const store = game.source === "steam" ? "Steam" : game.source === "epic" ? "Epic Games" : game.source === "gog" ? "GOG" : "Amazon Games";
++  const store = hydra ? "Hydra" : game.source === "steam" ? "Steam" : game.source === "epic" ? "Epic Games" : game.source === "gog" ? "GOG" : "Amazon Games";
+   const rows: PanelRow[] = [];
+-  if (volume) {
++  if (hydra && catalog?.Ready) {
++    rows.push({ id: "install-location", label: "Open download folder", detail: catalog.Ready, leading: <SettingsShortcutIcon id="install-location" />,
++      run: () => void showHydraFolder(game.id) },
++      { id: "install-start", label: t("Choose the program"), leading: <SettingsShortcutIcon id="install-start" />, run: () => setBrowsing(true) },
++      { id: "hydra-forget", label: "Remove from queue", detail: "Keep the downloaded files", run: () => finish(() => {
++        onClose();
++        void stopHydra(game.id, true);
++      }) });
++  } else if (hydra && catalog && !choices.length) {
++    rows.push({ id: "install-location", label: "Check sources again", run: () => {
++      void hydraOptions(game.id).then(showSources, e => toast(errorText(e), "warn"));
++    } });
++  } else if (volume) {
+     rows.push({
+       id: "install-location", label: t("Installation drive"), leading: <SettingsShortcutIcon id="install-location" />,
+       detail: t("{size} free", { size: size(volume.freeBytes) }),
+@@ -164,13 +198,19 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+       },
+     });
+   }
+-  if (options || volume) {
++  if (hydra && selected) {
++    rows.unshift({ id: "hydra-source", label: "Download source", leading: <SourceIcon source="hydra" />,
++      detail: [selected.Title, selected.Host, selected.Date?.slice(0,10), selected.Size].filter(Boolean).join(" · "),
++      choice: { value: key, display: selected.Source, onSelect: select, options: choices.map(o => ({
++        id: o.Key, label: [o.Source, o.Title, o.Size, o.Host].filter(Boolean).join(" · ") })) } });
++  }
++  if ((options || volume) && (!hydra || selected)) {
+     rows.push({
+       id: "install-start", label: t("Install"), leading: <SettingsShortcutIcon id="install-start" />,
+       value: needed != null ? size(needed) : undefined, disabled: !canInstall, hint: "Install", run: install,
+     });
+   }
+-  const title = t("Install options");
++  const title = catalog?.Ready ? "Finish installation" : t("Install options");
+   const active = present && !browsing;
+   return <dialog ref={dialog} className="action-confirm store-install-dialog" aria-labelledby={titleId} aria-describedby={gameId}
+     onCancel={(event) => {
+@@ -193,6 +233,15 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+               <p className="keyflow-intro" id={gameId}>{game.name}</p>
+             </div>
+           </header>
++          {catalog && <p className="keyflow-intro">{catalog.Ready ?
++            "If setup is required, review and run it from the folder first. Then select the installed game executable."
++            : !catalog.Sources ? "No sources configured in Hydra." : !choices.length ?
++              (catalog.Options.length ? "These downloads require Hydra. Aster supports direct HTTPS ZIP and Windows installer files." :
++                "No matches in the local index. Refresh your sources in Hydra.")
++            : "Only install files you own from sources you trust. Aster extracts ZIPs and never runs installers automatically."}
++            {!!catalog.Failed && " Some indexes could not be read."}</p>}
++          {!!catalog?.Options?.some(o => o.Reason) && <p className="keyflow-intro">
++            {catalog.Options.filter(o => o.Reason).length} unavailable · {Array.from(new Set(catalog.Options.map(o => o.Reason).filter(Boolean))).join(", ")}</p>}
+           {short && <p className="keyflow-error" role="alert">
+             {t("There isn't enough free space in the chosen folder for this game. Choose a folder on another drive.")}
+           </p>}
+@@ -200,14 +249,19 @@ export function StoreInstallDialog({ game, onClose, onInstall }: { game: Game; o
+             {volumeError ?? t("No Xbox installation drives are available")}
+           </p>}
+           <PanelList title={title} rows={rows} active={active} settingsRows syncFocus embedded
+-            initialId="install-location" onClose={close} backLabel="Cancel">
++            initialId={selected ? "hydra-source" : "install-location"} onClose={close} backLabel="Cancel">
+             {loading && <AsterLoader variant="block" className="store-install-waiting" />}
+           </PanelList>
+         </div>
+       </div>
+       <HintBar />
+       <AnimatePresence>
+-        {browsing && present && <FolderPicker key="install-location" cancelDirect portalHost={layer.current ?? undefined}
++        {browsing && present && catalog?.Ready && <FolderPicker key="hydra-program" mode="executable" cancelDirect portalHost={layer.current ?? undefined}
++          title={t("Choose the game's program")} initial={catalog.Ready} onDone={path => {
++            setBrowsing(false);
++            if (path) finish(() => { onClose(); void registerHydra(game.id, path); });
++          }} />}
++        {browsing && present && !catalog?.Ready && <FolderPicker key="install-location" cancelDirect portalHost={layer.current ?? undefined}
+           title={t("Choose install location")} initial={location}
+           footerNote={t("{store} games go in a folder of their own inside the one you choose.", { store })} onDone={choose} />}
+       </AnimatePresence>
+diff --git a/src/hydraInstall.test.mjs b/src/hydraInstall.test.mjs
+new file mode 100644
+index 0000000..ed5a3c9
+--- /dev/null
++++ b/src/hydraInstall.test.mjs
+@@ -0,0 +1,49 @@
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import { stripTypeScriptTypes } from "node:module";
++import { runInNewContext } from "node:vm";
++import test from "node:test";
++
++const code = readFileSync(new URL("./hydraInstall.ts", import.meta.url), "utf8")
++  .replace(/^import .*$/gm, "").replaceAll("export ", "");
++const tick = () => new Promise(resolve => setImmediate(resolve));
++
++test("Hydra transfers serialize, pause, resume, cancel and wait for program selection", async () => {
++  const state = { installs: {}, games: [] };
++  const active = [];
++  let saved = "";
++  const ui = runInNewContext(stripTypeScriptTypes(code) + "\n({queueHydra,stopHydra,resumeHydra,registerHydra})", {
++    Channel: class {}, toast() {}, t: x => x, errorText: String,
++    useStore: { getState: () => state, setState: fn => Object.assign(state, fn(state)) },
++    localStorage: { setItem: (_, value) => { saved = value; } },
++    refreshInstalledLibrary: async () => {},
++    invoke: async (_, { request, events }) => {
++      if (request.Action === "download") return new Promise((resolve, reject) => active.push({ request, events, resolve, reject }));
++      if (request.Action === "stop") active.shift().reject("paused");
++      return true;
++    },
++  });
++  ui.queueHydra("hydra:a", "one", "D:");
++  ui.queueHydra("hydra:b", "two", "E:");
++  ui.queueHydra("hydra:c", "three", "E:");
++  assert.equal(active.length, 1);
++  assert.equal(state.installs["hydra:b"].queuePosition, 1);
++  active[0].events.onmessage({ State:"downloading", Downloaded: 42, Total: 100 });
++  assert.equal(state.installs["hydra:a"].percent, 42);
++  await ui.stopHydra("hydra:c", true);
++  assert.ok(!state.installs["hydra:c"]);
++  await ui.stopHydra("hydra:a");
++  await tick();
++  assert.equal(state.installs["hydra:a"].state, "paused");
++  assert.equal(active[0].request.ID, "hydra:b");
++  ui.resumeHydra("hydra:a");
++  active.shift().resolve("E:/files");
++  await tick();
++  assert.equal(state.installs["hydra:b"].errorCode, "hydra.ready");
++  assert.equal(active[0].request.ID, "hydra:a");
++  await ui.stopHydra("hydra:a", true);
++  await tick();
++  await ui.registerHydra("hydra:b", "E:/files/game.exe");
++  assert.equal(saved, "[]");
++  assert.deepEqual(Object.keys(state.installs), []);
++});
+diff --git a/src/hydraInstall.ts b/src/hydraInstall.ts
+new file mode 100644
+index 0000000..21fde9c
+--- /dev/null
++++ b/src/hydraInstall.ts
+@@ -0,0 +1,132 @@
++import { Channel, invoke } from "@tauri-apps/api/core";
++import { errorText, t } from "./i18n";
++import { refreshInstalledLibrary, toast, useStore } from "./store";
++import type { InstallProgress } from "./types";
++
++type Option = { Key: string; Title: string; Source: string; Host: string; Date: string; Size: string; Reason: string };
++export type Catalog = { Options: Option[]; Sources: number; Failed: number; Ready?: string };
++type Progress = { State: "downloading" | "installing"; Downloaded: number; Total: number };
++type Job = { ID: string; Key: string; Location: string; ready?: string };
++const jobs = new Map<string, Job>();
++const queue: string[] = [];
++const storage = "aster.hydra.transfers.v1";
++let active: string | undefined;
++let stopping: "pause" | "cancel" | undefined;
++
++function helper<T>(Action: string, request: Partial<Job> & { Program?: string }, progress?: (p: Progress) => void) {
++  const events = new Channel<Progress>();
++  events.onmessage = p => progress?.(p);
++  return invoke<T>("hydra_install", { request: { Action, ...request }, events });
++}
++
++export const hydraOptions = (ID: string) => helper<Catalog>("options", { ID });
++export const showHydraFolder = (ID: string) => helper("folder", { ID }).catch(e => toast(errorText(e), "warn"));
++
++function save() {
++  try { localStorage.setItem(storage, JSON.stringify([...jobs.values()])); } catch { /* helper keeps partials */ }
++}
++function update(id: string, state?: InstallProgress["state"], extra: Partial<InstallProgress> = {}) {
++  useStore.setState(s => {
++    const installs = { ...s.installs };
++    if (!state) delete installs[id];
++    else installs[id] = { ...(installs[id] ?? { downloaded: 0, total: 0, percent: 0 }), id, state,
++      queuePosition: undefined, error: undefined, speed: undefined, ...extra };
++    return { installs };
++  });
++}
++function pending() {
++  queue.forEach((id, i) => update(id, "pending", { queuePosition: i + 1 }));
++}
++function ready(job: Job) {
++  update(job.ID, "paused", { errorCode: "hydra.ready", percent: 100 });
++}
++export function restoreHydra() {
++  try {
++    for (const item of JSON.parse(localStorage.getItem(storage) ?? "[]")) {
++      const { ID, Key, Location, ready: folder } = item;
++      if (!useStore.getState().games.some(g => g.id === ID && g.source === "hydra" && !g.installed) || jobs.has(ID)) continue;
++      const job: Job = { ID, Key, Location, ready: folder };
++      jobs.set(ID, job);
++      if (folder) ready(job); else update(ID, "paused");
++    }
++  } catch { /* ignore unreadable preferences */ }
++}
++export function queueHydra(ID: string, Key: string, Location: string) {
++  if (jobs.has(ID)) return;
++  jobs.set(ID, { ID, Key, Location });
++  save();
++  resumeHydra(ID);
++}
++export function resumeHydra(id: string) {
++  const job = jobs.get(id);
++  if (!job || job.ready || id === active || queue.includes(id)) return;
++  queue.push(id);
++  pending();
++  void pump();
++}
++async function discard(id: string) {
++  try {
++    await helper("cancel", { ID: id });
++    jobs.delete(id);
++    save();
++    update(id);
++  } catch (e) { update(id, "paused"); toast(errorText(e), "warn"); }
++}
++export async function stopHydra(id: string, cancel = false) {
++  if (!jobs.has(id)) { if (cancel) await discard(id); return; }
++  if (active === id) {
++    if (stopping) return;
++    stopping = cancel ? "cancel" : "pause";
++    update(id, "canceling");
++    await helper("stop", { ID: id }).catch(e => toast(errorText(e), "warn"));
++  } else if (cancel) {
++    const i = queue.indexOf(id);
++    if (i >= 0) queue.splice(i, 1);
++    pending();
++    update(id, "canceling");
++    await discard(id);
++  }
++}
++async function pump() {
++  if (active || !queue.length) return;
++  const id = queue.shift()!;
++  const job = jobs.get(id)!;
++  active = id;
++  pending();
++  update(id, "downloading");
++  let at = 0, bytes = 0;
++  try {
++    job.ready = await helper<string>("download", job, p => {
++      if (active !== id || stopping) return;
++      const now = Date.now();
++      const speed = at && now > at && p.State === "downloading" ? Math.max(0, (p.Downloaded - bytes) * 1000 / (now - at)) : 0;
++      at = now; bytes = p.Downloaded;
++      update(id, p.State, { downloaded: bytes, total: p.Total, speed, at,
++        percent: p.Total ? Math.min(100, bytes * 100 / p.Total) : 0 });
++    });
++    save();
++    ready(job);
++    toast("Download complete. Choose the game's program in Details.", "info", "installs", id);
++  } catch (e) {
++    if (stopping === "cancel") await discard(id);
++    else {
++      update(id, "paused", { error: stopping ? undefined : errorText(e) });
++      if (!stopping) toast(errorText(e), "warn", "installs", id);
++    }
++  } finally {
++    active = undefined;
++    stopping = undefined;
++    void pump();
++  }
++}
++export async function registerHydra(ID: string, Program: string) {
++  try {
++    await helper("register", { ID, Program });
++    jobs.delete(ID);
++    save();
++    update(ID);
++    await refreshInstalledLibrary();
++    if (!useStore.getState().games.some(g => g.id === ID && g.installed)) toast("Program saved. Refresh your library when Hydra is available.", "warn");
++    else toast(t("Installed"), "info", "installs", ID);
++  } catch (e) { toast(errorText(e), "warn"); }
++}
+diff --git a/src/store.ts b/src/store.ts
+index a222c22..3672430 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -1,3 +1,4 @@
++import { restoreHydra, stopHydra } from "./hydraInstall";
+ import { beginLaunchTransition, type LaunchTransition } from "./launchTransition";
+ import { measureStartup, startupMark } from "./startupTrace";
+ import { gamePassPartner, partnerLibrary } from "./gamePassPartners";
+@@ -608,7 +609,7 @@ async function recordInstalled(game: Game, installedAt: number) {
+ function rememberInstalls() {
+   try {
+     const installs = get().installs;
+-    const ids = Object.keys(installs).filter(id => installs[id].state !== "done");
++    const ids = Object.keys(installs).filter(id => !id.startsWith("hydra:") && installs[id].state !== "done");
+     localStorage.setItem(INSTALLING_KEY, JSON.stringify(ids));
+     localStorage.setItem(INSTALL_STARTS_KEY, JSON.stringify(Object.fromEntries(installStarts)));
+     localStorage.setItem(INSTALLING_STORE_KEY, JSON.stringify(ids.map((id) => get().storeGames[id]).filter((g) => g?.id.startsWith("msstore:"))));
+@@ -825,6 +826,7 @@ async function initialize() {
+   const devStep = import.meta.env.DEV ? new URLSearchParams(location.search).get("setup") : null;
+   if (devStep !== null) set({ setupStep: Math.max(0, Math.min(17, Number(devStep) || 0)) });
+   await measureStartup("library-enrichment", () => rescan(true));
++  if (isTauri) restoreHydra();
+   void startupEmulationUpdate();
+   // Andrea, 17 Dec: a newer Aster on GitHub is announced once, with a notice that opens Settings → Aster updates.
+   if (isTauri || new URLSearchParams(location.search).has("asterUpdate")) setTimeout(() => void announceAsterUpdate().then((release) => {
+@@ -1442,7 +1444,7 @@ async function launchSelected(game: Game, origin?: ActivityOrigin, details = fal
+   if (!game.installed) {
+     if (get().installs[game.id]) return set({ detailsId: game.id });
+     // Ask for the destination before starting a new download.
+-    if (game.managedInstall || game.source === "steam") return set({ detailsId: game.id, installAsk: { id: game.id, anyway: true } });
++    if (game.managedInstall || game.source === "steam" || game.source === "hydra") return set({ detailsId: game.id, installAsk: { id: game.id, anyway: true } });
+     if (askStoreAccount(game)) return;
+     if (externalInstall(game.source)) {
+       toast(t("Opening {store} to install {name}", { store: sourceLabel(game), name: game.name }));
+@@ -2062,6 +2064,7 @@ export function askCancel(game: Game) {
+ }
+ 
+ export async function cancelInstall(game: Game) {
++  if (game.source === "hydra") return stopHydra(game.id, true);
+   const before = get().installs[game.id];
+   if (!before || before.state === "canceling" || before.state === "done") return;
+   if (removeQueuedStoreUpdate(game.id)) {
+diff --git a/src/views/Details.tsx b/src/views/Details.tsx
+index c0ffb1d..ccd78a9 100644
+--- a/src/views/Details.tsx
++++ b/src/views/Details.tsx
+@@ -1,3 +1,4 @@
++import { resumeHydra, stopHydra } from "../hydraInstall";
+ import { useGameUpdate } from "../storeUpdates";
+ import { startStoreUpdate } from "../store";
+ import { howLongToBeatIcon, PlaytimeDialog, PlaytimeLabel, usePlaytime } from "../components/Playtime";
+@@ -300,7 +301,7 @@ function actionsFor(game: Game, running: boolean, install: InstallProgress | und
+   // Aster does not sell Steam games and never sends the player to the Steam window for it: no «Buy»
+   // button that could only answer with a notice. The page says so in a note under the buttons.
+   if (isStoreItem(game) && game.source === "steam") return [];
+-  if (!game.installed && ["hydra", "kryoto", "ascendara"].includes(game.source)) {
++  if (!game.installed && ["kryoto", "ascendara"].includes(game.source)) {
+     return [{ id: "play", label: t("Not installed") + " · " + sourceLabel(game), primary: true, icon: null,
+       run: () => toast("Install in " + sourceLabel(game) + " and refresh the library.", "warn") }];
+   }
+@@ -315,6 +316,19 @@ function actionsFor(game: Game, running: boolean, install: InstallProgress | und
+       run: () => void api.openXboxStore(game.id.replace("msstore:", "")).catch((e) => toast(errorText(e), "warn")),
+     }];
+   }
++  if (game.source === "hydra" && !game.installed) {
++    const open = () => useStore.setState({ installAsk: { id: game.id, anyway: true } });
++    if (!install || install.errorCode === "hydra.ready") return [
++      { id: "play", label: install ? "Finish installation" : t("Install"), primary: true, icon: install ? OPEN_ICON : DOWNLOAD, run: open }];
++    const paused = install.state === "paused";
++    const change = () => paused ? resumeHydra(game.id) : void stopHydra(game.id);
++    const transfer: Action[] = [{ id: "play", label: installLabel(install), primary: true, icon: DOWNLOAD,
++      progress: install.total ? installBarPercent(install) : undefined, run: () => { if (paused) change(); } }];
++    if (paused || install.state === "downloading") transfer.push({ id: "steam", label: t(paused ? "Resume" : "Pause"),
++      icon: paused ? PLAY_ICON : PAUSE_ICON, run: change });
++    transfer.push({ id: "cancel", label: t("Cancel"), busy: install.state === "canceling", icon: null, run: () => askCancel(game) });
++    return transfer;
++  }
+   if (install) {
+     const bar: Action = { id: "play", label: installLabel(install), primary: true, progress: install.total > 0 || (game.managedInstall && install.percent > 0) ? installBarPercent(install) : undefined,
+       // A download of Aster's own that a crash or a closed Aster interrupted goes on where it was.
+@@ -1083,6 +1097,7 @@ export function Details() {
+         ) : (
+           ((isCatalog(game) && offAccount) || (!isStoreItem(game) && !storeGame.asking && storeGame.offAccount)) && !install && <p className="details-note">{t("This game isn't on your Microsoft account. Without an active Game Pass or a purchase it won't start after downloading.")}</p>
+         )}
++        {game.source === "hydra" && install?.error && <p className="details-note">{install.error}</p>}
+         {info?.description && (
+           <motion.div className="details-desc" {...enter(0.28)}>
+             <ScrollingDescription className="details-description-viewport" key={game.id} text={info.description} />
