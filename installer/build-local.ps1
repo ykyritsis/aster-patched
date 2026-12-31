@@ -1,7 +1,7 @@
 # Build in user space. Never install, elevate, change policy or upload files.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
+if ($env:OS -ne 'Windows_NT' -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'Build.bat targets Windows x64.'
 }
 foreach ($tool in 'git.exe','node.exe','npm.cmd','rustc.exe','cargo.exe') {
@@ -48,8 +48,10 @@ $patches = '00-selection.patch','06-ally-game-bar.patch','07-launcher-handoff.pa
 $key = ($patches | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash.Substring(0,16) }) -join '-'
 $src = Join-Path $work "src-$($rev.Substring(0,10))-$key"
 $env:CARGO_TARGET_DIR = Join-Path $work 'target'
+$env:CARGO_INCREMENTAL = '1'
 $env:CARGO_PROFILE_RELEASE_LTO = 'false'
-$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
+$env:CARGO_PROFILE_RELEASE_OPT_LEVEL = '2'
+$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '64'
 $env:TAURI_CONFIG = '{"bundle":{"resources":[]}}'
 $exe = Join-Path $env:CARGO_TARGET_DIR 'release/aster.exe'
 $stamp = Join-Path $src '.built-sha256'
@@ -84,6 +86,7 @@ if ((Test-Path -LiteralPath $stamp) -and (Test-Path -LiteralPath $exe) -and
 $package = Join-Path $out 'package'
 & (Join-Path $PSScriptRoot 'package.ps1') -Aster $exe -OutDir $package
 $zip = Join-Path $out 'Aster-patched-1.4.0.zip'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($package,$zip)
 Write-Host "Ready: $zip"
 Write-Host 'SHA-256:' (Get-FileHash -LiteralPath $zip).Hash

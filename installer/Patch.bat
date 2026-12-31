@@ -7,6 +7,15 @@ rem Inspect this file before running. All file changes are under Program Files\A
 set "PATCH_DIR=%~dp0"
 set "PATCH_MODE=%~1"
 set "APP_SHA=__APP_SHA__"
+if "%PATCH_MODE%"=="" set "PATCH_MODE=install"
+rem Auto-elevate on double-click (skip when running under test.ps1).
+if "%TEST_ASTER_PARENT%"=="" (
+  net session >nul 2>&1
+  if errorlevel 1 (
+    "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%PATCH_MODE%' -Verb RunAs"
+    exit /b %errorlevel%
+  )
+)
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -Command ^
  "$ErrorActionPreference='Stop';" ^
  "try {" ^
