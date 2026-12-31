@@ -26,19 +26,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24.4'
-          cache-dependency-path: collection/hydra/bridge/go.sum
-      - run: go test ./...
-        working-directory: collection/hydra/bridge
-      - run: go build -trimpath -buildvcs=false -o ../../../AsterHydra.exe .
-        working-directory: collection/hydra/bridge
       - run: git apply ../collection/patches/00-selection.patch
         working-directory: upstream
       - run: git apply ../collection/patches/06-ally-game-bar.patch
         working-directory: upstream
-      - run: git apply ../collection/patches/07-hydra-install.patch
+      - run: git apply ../collection/patches/07-launcher-handoff.patch
         working-directory: upstream
       - run: git apply ../collection/patches/08-ally-companion.patch
         working-directory: upstream
@@ -46,7 +38,7 @@ jobs:
         id: binary
         with:
           path: upstream/src-tauri/target/release/aster.exe
-          key: windows-x64-f452b570-v1-${{ hashFiles('collection/patches/00-selection.patch', 'collection/patches/06-ally-game-bar.patch', 'collection/patches/07-hydra-install.patch', 'collection/patches/08-ally-companion.patch') }}
+          key: windows-x64-f452b570-v1-${{ hashFiles('collection/patches/00-selection.patch', 'collection/patches/06-ally-game-bar.patch', 'collection/patches/07-launcher-handoff.patch', 'collection/patches/08-ally-companion.patch') }}
       - if: steps.binary.outputs.cache-hit != 'true'
         run: npm ci
         working-directory: upstream
@@ -63,7 +55,7 @@ jobs:
       - name: Package Windows installer
         shell: pwsh
         run: |
-          ./collection/installer/package.ps1 -Aster ./upstream/src-tauri/target/release/aster.exe -Reader ./AsterHydra.exe -OutDir ./package
+          ./collection/installer/package.ps1 -Aster ./upstream/src-tauri/target/release/aster.exe -OutDir ./package
       - uses: actions/upload-artifact@v4
         with:
           name: Aster-patched-1.4.0

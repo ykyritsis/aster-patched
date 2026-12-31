@@ -4,17 +4,47 @@ $PSNativeCommandUseErrorActionPreference = $true
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'Build.bat targets Windows x64.'
 }
-foreach ($tool in 'git.exe','go.exe','node.exe','npm.cmd','rustc.exe','cargo.exe') {
+foreach ($tool in 'git.exe','node.exe','npm.cmd','rustc.exe','cargo.exe') {
     if (!(Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
-        throw "Missing $tool. See README.md for the build tools."
+        throw "Missing $tool. See docs/guide.md for the build tools."
     }
 }
 if ([int](node.exe -p 'parseInt(process.versions.node)') -lt 24) { throw 'Use Node.js 24 or newer.' }
-if ((rustc.exe -vV) -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Use the x64 MSVC Rust toolchain.' }
+# Pick an x64 MSVC toolchain that is 1.100 or newer (Aster 1.4.0's locked crates require Rust 1.100+).
+function Get-RustInfo {
+    $lines = rustc.exe -vV
+    $hostTriple = ($lines | Where-Object { $_ -like 'host:*' } | Select-Object -First 1) -replace '^host:\s*', ''
+    $release = ($lines | Where-Object { $_ -like 'release:*' } | Select-Object -First 1) -replace '^release:\s*', ''
+    [pscustomobject]@{ Host = $hostTriple; Version = [version](($release -split '-')[0]) }
+}
+$rust = Get-RustInfo
+if ($rust.Host -ne 'x86_64-pc-windows-msvc' -or $rust.Version -lt [version]'1.100.0') {
+    $installed = @()
+    $rustupCmd = Get-Command rustup.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($rustupCmd) {
+        $rustupExe = $rustupCmd.Source
+    } else {
+        $rustupSibling = Join-Path (Split-Path (Get-Command rustc.exe -CommandType Application).Source) 'rustup.exe'
+        if (Test-Path -LiteralPath $rustupSibling) { $rustupExe = $rustupSibling }
+    }
+    if ($rustupExe) {
+        $installed = & $rustupExe toolchain list | ForEach-Object { ($_ -split '\s+')[0] }
+    }
+    foreach ($candidate in '1.100.0-x86_64-pc-windows-msvc','stable-x86_64-pc-windows-msvc') {
+        if ($installed -contains $candidate) {
+            $env:RUSTUP_TOOLCHAIN = $candidate
+            $rust = Get-RustInfo
+            if ($rust.Host -eq 'x86_64-pc-windows-msvc' -and $rust.Version -ge [version]'1.100.0') { break }
+        }
+    }
+}
+if ($rust.Host -ne 'x86_64-pc-windows-msvc' -or $rust.Version -lt [version]'1.100.0') {
+    throw "Use the x64 MSVC Rust toolchain 1.100 or newer (found $($rust.Host) $($rust.Version)). Run: rustup toolchain install 1.100.0-x86_64-pc-windows-msvc"
+}
 $root = Split-Path $PSScriptRoot
 $work = Join-Path $root 'local-build'
 $rev = 'f452b5703689ad9f461e12cdbff5f66e0a17eb35'
-$patches = '00-selection.patch','06-ally-game-bar.patch','07-hydra-install.patch','08-ally-companion.patch' | ForEach-Object { Join-Path $root "patches/$_" }
+$patches = '00-selection.patch','06-ally-game-bar.patch','07-launcher-handoff.patch','08-ally-companion.patch' | ForEach-Object { Join-Path $root "patches/$_" }
 $key = ($patches | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash.Substring(0,16) }) -join '-'
 $src = Join-Path $work "src-$($rev.Substring(0,10))-$key"
 $env:CARGO_TARGET_DIR = Join-Path $work 'target'
@@ -22,20 +52,14 @@ $env:CARGO_PROFILE_RELEASE_LTO = 'false'
 $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
 $env:TAURI_CONFIG = '{"bundle":{"resources":[]}}'
 $exe = Join-Path $env:CARGO_TARGET_DIR 'release/aster.exe'
-$reader = Join-Path $work 'AsterHydra.exe'
 $stamp = Join-Path $src '.built-sha256'
 $out = Join-Path $work (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
-Write-Host "Building locally under $work. Git, npm, Cargo and Go may download dependencies."
+Write-Host "Building locally under $work. Git, npm and Cargo may download dependencies."
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 function Run([string]$tool, [string[]]$arguments) {
     & $tool @arguments
     if ($LASTEXITCODE -ne 0) { throw "$tool failed ($LASTEXITCODE)" }
 }
-Push-Location -LiteralPath (Join-Path $root 'hydra/bridge')
-try {
-    Run go.exe @('test','./...')
-    Run go.exe @('build','-trimpath','-buildvcs=false','-o',$reader,'.')
-} finally { Pop-Location }
 if (!(Test-Path -LiteralPath $src)) {
     $stage = Join-Path $out 'source'
     Run git.exe @('init','-q',$stage)
@@ -58,7 +82,7 @@ if ((Test-Path -LiteralPath $stamp) -and (Test-Path -LiteralPath $exe) -and
     } finally { Pop-Location }
 }
 $package = Join-Path $out 'package'
-& (Join-Path $PSScriptRoot 'package.ps1') -Aster $exe -Reader $reader -OutDir $package
+& (Join-Path $PSScriptRoot 'package.ps1') -Aster $exe -OutDir $package
 $zip = Join-Path $out 'Aster-patched-1.4.0.zip'
 [IO.Compression.ZipFile]::CreateFromDirectory($package,$zip)
 Write-Host "Ready: $zip"

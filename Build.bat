@@ -2,7 +2,7 @@
 setlocal
 where pwsh.exe >nul 2>&1
 if errorlevel 1 (
-  echo PowerShell 7 is required. See README.md for the Windows build tools.
+  echo PowerShell 7 is required. See docs/guide.md for the Windows build tools.
   pause
   exit /b 1
 )
