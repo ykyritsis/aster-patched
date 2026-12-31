@@ -1,33 +1,3 @@
-diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index c1d138a..80977a4 100644
---- a/src-tauri/src/lib.rs
-+++ b/src-tauri/src/lib.rs
-@@ -452,7 +452,7 @@ fn snapshot_inner(state: &AppState, include_covers: bool) -> Vec<Game> {
-     let custom: std::collections::HashSet<_> = linked_folders::visible_custom(&user).map(|entry| entry.id.as_str()).collect();
-     games.retain(|game| {
-         if game.source == "xbox" && matches!(&game.launch, model::Launch::Uri { uri } if uri.rsplit_once('!').is_some_and(|(_, id)| gamepass::stub_app(id))) { return false; }
--        if game.id.starts_with("app:") { return apps.contains(&game.source_id); }
-+        if game.id.starts_with("app:") { return game.source == "launcher" || apps.contains(&game.source_id); }
-         if game.id.starts_with("custom:") { return custom.contains(game.source_id.as_str()); }
-         true
-     });
-@@ -688,6 +688,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
-     }
-     let edge = apps::edge();
-     scan.games.extend(shown.iter().map(|a| apps::game_of(a, edge.as_deref())));
-+    scan.games.extend(apps::installed_launchers(&icons));
-     scan.asset_dirs.extend(shown.iter().filter_map(|a| a.location.as_ref().map(std::path::PathBuf::from)));
-     scan.asset_dirs.push(icons);
-     allow_assets(app, &scan.asset_dirs);
-@@ -765,7 +766,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
-         let mut included = std::collections::HashSet::new();
-         let current_apps: std::collections::HashSet<_> = user.apps.iter().map(apps::AppEntry::id).collect();
-         scan.games.retain_mut(|game| {
--            if game.id.starts_with("app:") { return current_apps.contains(&game.source_id); }
-+            if game.id.starts_with("app:") { return game.source == "launcher" || current_apps.contains(&game.source_id); }
-             if game.source != "custom" || game.is_app() { return true; }
-             let Some(entry) = custom.get(game.source_id.as_str()) else { return false };
-             if entry.rom_path.is_some() && game.emulated_title_path == entry.rom_path {
 diff --git a/src-tauri/src/apps.rs b/src-tauri/src/apps.rs
 index 52ebbd0..f5fc851 100644
 --- a/src-tauri/src/apps.rs
@@ -137,6 +107,59 @@ index 52ebbd0..f5fc851 100644
  pub const YOUTUBE: &str = "https://www.youtube.com";
  /// Sites offered as apps. Each opens in an Edge window without the address bar.
  pub const SITES: &[(&str, &str)] = &[
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 8c050fb..783f215 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -452,7 +452,7 @@ fn snapshot_inner(state: &AppState, include_covers: bool) -> Vec<Game> {
+     let custom: std::collections::HashSet<_> = linked_folders::visible_custom(&user).map(|entry| entry.id.as_str()).collect();
+     games.retain(|game| {
+         if game.source == "xbox" && matches!(&game.launch, model::Launch::Uri { uri } if uri.rsplit_once('!').is_some_and(|(_, id)| gamepass::stub_app(id))) { return false; }
+-        if game.id.starts_with("app:") { return apps.contains(&game.source_id); }
++        if game.id.starts_with("app:") { return game.source == "launcher" || apps.contains(&game.source_id); }
+         if game.id.starts_with("custom:") { return custom.contains(game.source_id.as_str()); }
+         true
+     });
+@@ -688,6 +688,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
+     }
+     let edge = apps::edge();
+     scan.games.extend(shown.iter().map(|a| apps::game_of(a, edge.as_deref())));
++    scan.games.extend(apps::installed_launchers(&icons));
+     scan.asset_dirs.extend(shown.iter().filter_map(|a| a.location.as_ref().map(std::path::PathBuf::from)));
+     scan.asset_dirs.push(icons);
+     allow_assets(app, &scan.asset_dirs);
+@@ -765,7 +766,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
+         let mut included = std::collections::HashSet::new();
+         let current_apps: std::collections::HashSet<_> = user.apps.iter().map(apps::AppEntry::id).collect();
+         scan.games.retain_mut(|game| {
+-            if game.id.starts_with("app:") { return current_apps.contains(&game.source_id); }
++            if game.id.starts_with("app:") { return game.source == "launcher" || current_apps.contains(&game.source_id); }
+             if game.source != "custom" || game.is_app() { return true; }
+             let Some(entry) = custom.get(game.source_id.as_str()) else { return false };
+             if entry.rom_path.is_some() && game.emulated_title_path == entry.rom_path {
+@@ -3490,6 +3491,9 @@ async fn remove_library_entry_and_snapshot(app: AppHandle, id: String, prefix: &
+ /// Takes an app off the Apps tab for good: a known one doesn't come back by itself.
+ #[tauri::command]
+ async fn remove_app(app: AppHandle, id: String) -> Result<Vec<Game>, String> {
++    if id.starts_with("app:launcher-") {
++        return Err("Built-in launchers cannot be removed".into());
++    }
+     remove_library_entry_and_snapshot(app, id, "app:").await
+ }
+ 
+diff --git a/src/components/GameQuickMenu.tsx b/src/components/GameQuickMenu.tsx
+index dbb566e..6371722 100644
+--- a/src/components/GameQuickMenu.tsx
++++ b/src/components/GameQuickMenu.tsx
+@@ -817,7 +817,7 @@ function GameMenuPages({ game, onClose }: { game: Game; onClose: () => void }) {
+       ...(isEmulatedGame && known.settings && !opened.settings ? [emulation] : []),
+       ...(isEmulatedGame && known.enhancements && !opened.enhancements ? [enhancements] : []),
+     ] : []),
+-    ...(appMenu && libraryGame ? [{ id: "remove-app", label: t("Remove"),
++    ...(appMenu && libraryGame && !current.tags?.includes("launcher") ? [{ id: "remove-app", label: t("Remove"),
+       icon: <path d="M4 6h16M9 6V3h6v3M6 6l1 14h10l1-14M10 10v6m4-6v6" />, run: () => setRemovalOpen(true) }] : []),
+   ];
+   const properties: Item[] = [
 diff --git a/src/styles.css b/src/styles.css
 index cb55b49..262f9bc 100644
 --- a/src/styles.css
@@ -157,7 +180,7 @@ index cb55b49..262f9bc 100644
  .apps-shelf .app-tile { display: block; width: 100%; padding: 0; }
  /* The whole slot grows, as a Home cover does: the frame keeps its size and is free to lean. */
 diff --git a/src/views/Apps.tsx b/src/views/Apps.tsx
-index 59fc0f8..80b45d1 100644
+index 59fc0f8..f3d2739 100644
 --- a/src/views/Apps.tsx
 +++ b/src/views/Apps.tsx
 @@ -31,12 +31,12 @@ const PLUS = (
@@ -262,7 +285,7 @@ index 59fc0f8..80b45d1 100644
  
    useEffect(() => {
      if (!active) return;
-@@ -129,7 +162,7 @@ export function Apps({ active }: { active: boolean }) {
+@@ -129,15 +162,16 @@ export function Apps({ active }: { active: boolean }) {
    useEffect(() => {
      setArmed(null);
      setRemoving(null);
@@ -271,12 +294,23 @@ index 59fc0f8..80b45d1 100644
  
    const open = (n: number) => {
      const x = tiles[n];
-@@ -151,16 +184,27 @@ export function Apps({ active }: { active: boolean }) {
+     if (x.kind === "add") return setAdding(true);
+     launch(x.app);
+   };
+-  const options = (game: Game, n: number) => {
+-    setIndex(n);
++  const options = (game: Game, n: number, launcher = false) => {
++    if (launcher) setLauncherIndex(n);
++    else setIndex(n);
+     useStore.setState({ gameMenu: game });
+   };
+   const close = (a: Game) => {
+@@ -151,16 +185,27 @@ export function Apps({ active }: { active: boolean }) {
      (a) => {
        if (a === "y" || a === "search") return setSearching(true);
        if (a === "b" && query !== null) return searchApps(null);
 -      if (a === "menu" && app) return options(app, i);
-+      if (a === "menu" && app && !onLauncher) return options(app, i);
++      if (a === "menu" && app) return options(app, onLauncher ? li : i, onLauncher);
        switch (a) {
 +        case "down":
 +          return activeRow === "apps" && launchers.length > 0 ? setRow("launchers") : "edge";
@@ -300,7 +334,7 @@ index 59fc0f8..80b45d1 100644
            return app ? isRunning ? close(app) : setRemoving(app) : "edge";
          default:
            return false;
-@@ -171,19 +215,22 @@ export function Apps({ active }: { active: boolean }) {
+@@ -171,9 +216,11 @@ export function Apps({ active }: { active: boolean }) {
    );
    const hints: Hint[] = !app
      ? [["a", "Add app"], ["y", "Search"]]
@@ -314,10 +348,8 @@ index 59fc0f8..80b45d1 100644
 +        : [["a", "Open"], ["x", "Remove"], ["y", "Search"]];
    const searchHints: Hint[] = query !== null ? [...hints.map(([button, label]) => button === "y" ? [button, "Search apps"] as Hint : [button, label] as Hint), ["b", "Show all apps"]]
      : hints.map(([button, label]) => button === "y" ? [button, "Search apps"] as Hint : [button, label] as Hint);
--  useHints(app ? [...searchHints, ["menu", "App options"]] : searchHints, Layer.view, active && !adding && !searching);
-+  useHints(app && !onLauncher ? [...searchHints, ["menu", "App options"]] : searchHints, Layer.view, active && !adding && !searching);
- 
-   // The focused tile sits first; the edge of the previous one peeks in from the left, dimmed.
+   useHints(app ? [...searchHints, ["menu", "App options"]] : searchHints, Layer.view, active && !adding && !searching);
+@@ -182,8 +229,9 @@ export function Apps({ active }: { active: boolean }) {
    const step = (TILE_W + GAP) * rem;
    const extra = TILE_W * (FOCUS_SCALE - 1) * rem;
    const xOf = (n: number) => (n - i) * step + (n > i ? extra : 0);
@@ -328,7 +360,7 @@ index 59fc0f8..80b45d1 100644
      const hidden = n < i - 1 || xOf(n) > 125 * rem;
      return <motion.div key={x.kind === "app" ? x.app.id : "add"} className="apps-slot" initial={false}
        animate={{ x: xOf(n), scale: focused ? FOCUS_SCALE : 1, opacity: hidden ? 0 : n === i - 1 ? 0.4 : 1 }}
-@@ -191,7 +238,7 @@ export function Apps({ active }: { active: boolean }) {
+@@ -191,7 +239,7 @@ export function Apps({ active }: { active: boolean }) {
      x.kind === "app" ? (
        <AppTile
          app={x.app}
@@ -337,7 +369,7 @@ index 59fc0f8..80b45d1 100644
          nearby={n >= i - 1 && xOf(n) <= 150 * rem}
          running={running.some((r) => r.id === x.app.id)}
          starting={appStarting(running, x.app.id)}
-@@ -202,26 +249,45 @@ export function Apps({ active }: { active: boolean }) {
+@@ -202,26 +250,46 @@ export function Apps({ active }: { active: boolean }) {
        />
      ) : (
        <AddTile
@@ -362,6 +394,7 @@ index 59fc0f8..80b45d1 100644
 +        armed={armed === item.id}
 +        closing={closingIds.includes(item.id)}
 +        onClick={() => { setLauncherIndex(n); launch(item); }}
++        onOptions={() => options(item, n, true)}
 +      />
 +    </motion.div>;
 +  });
@@ -387,7 +420,7 @@ index 59fc0f8..80b45d1 100644
          // The wheel moves one tile at a time, as on Home's shelf.
          if (!active || event.ctrlKey) return;
          const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-@@ -237,6 +303,26 @@ export function Apps({ active }: { active: boolean }) {
+@@ -237,6 +305,26 @@ export function Apps({ active }: { active: boolean }) {
        }}>
          {tileList}
        </div>

@@ -208,7 +208,7 @@ index 2bf4523..9cc39ef 100644
 +    }
 +}
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index c1d138a..f0dc1d1 100644
+index c1d138a..b7cf0d4 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
 @@ -2185,7 +2185,43 @@ async fn get_epic_achievement_catalog(state: State<'_, AppState>, id: String) ->
@@ -257,7 +257,7 @@ index c1d138a..f0dc1d1 100644
      let game = snapshot(&state).into_iter().find(|game| game.id == id).or_else(|| {
          state.cache.lock().unwrap().gamepass.games.iter().find(|game| game.id == id).cloned()
 diff --git a/src-tauri/src/library/launchers.rs b/src-tauri/src/library/launchers.rs
-index 246f355..dc4cfe0 100644
+index 246f355..1f875fb 100644
 --- a/src-tauri/src/library/launchers.rs
 +++ b/src-tauri/src/library/launchers.rs
 @@ -192,12 +192,23 @@ pub(super) fn watched_folders(source: &str) -> Vec<(PathBuf, bool)> {
@@ -285,7 +285,7 @@ index 246f355..dc4cfe0 100644
          },
      }
      out.retain(|(folder, _)| folder.is_dir());
-@@ -210,6 +221,479 @@ fn roaming(folder: &str) -> Option<PathBuf> {
+@@ -210,6 +221,555 @@ fn roaming(folder: &str) -> Option<PathBuf> {
      std::env::var_os("APPDATA").map(PathBuf::from).filter(|path| path.is_absolute()).map(|path| path.join(folder))
  }
  
@@ -377,6 +377,8 @@ index 246f355..dc4cfe0 100644
 +#[derive(Clone, Debug, PartialEq)]
 +struct LauncherDownload {
 +    id: String,
++    title: Option<String>,
++    image: Option<String>,
 +    state: &'static str,
 +    percent: f64,
 +    downloaded: u64,
@@ -394,6 +396,12 @@ index 246f355..dc4cfe0 100644
 +            "total": self.total,
 +            "at": now_secs() * 1000,
 +        });
++        if let Some(title) = self.title.as_deref().filter(|s| !s.is_empty()) {
++            out["title"] = Value::from(title);
++        }
++        if let Some(image) = self.image.as_deref().filter(|s| !s.is_empty()) {
++            out["image"] = Value::from(image);
++        }
 +        if let Some(speed) = self.speed {
 +            out["speed"] = Value::from(speed);
 +        }
@@ -472,10 +480,19 @@ index 246f355..dc4cfe0 100644
 +            .or_else(|| (total > 0).then(|| (downloaded as f64 / total as f64) * 100.0))
 +            .unwrap_or(0.0)
 +            .clamp(0.0, 100.0);
++        let title = non_empty(text(&row, "title")).or_else(|| non_empty(text(&row, "name")));
++        let image = non_empty(text(&row, "coverImageUrl"))
++            .or_else(|| non_empty(text(&row, "libraryImageUrl")))
++            .or_else(|| non_empty(text(&row, "iconUrl")));
 +        let speed = as_f64_num(field(&row, "downloadSpeed")).filter(|s| *s >= 0.0).map(|s| s as u64);
-+        out.push(LauncherDownload { id: hydra_game_id(shop, object), state, percent, downloaded, total, speed });
++        out.push(LauncherDownload { id: hydra_game_id(shop, object), title, image, state, percent, downloaded, total, speed });
 +    }
 +    out
++}
++
++fn non_empty(value: &str) -> Option<String> {
++    let trimmed = value.trim();
++    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 +}
 +
 +fn kryoto_active_downloads(value: &Value) -> Vec<LauncherDownload> {
@@ -504,13 +521,20 @@ index 246f355..dc4cfe0 100644
 +                as_f64_num(field(record, "speed")).filter(|s| *s >= 0.0).map(|s| s as u64),
 +            )
 +        };
++        let meta = field(record, "meta");
++        let title = non_empty(text(meta, "title"))
++            .or_else(|| non_empty(text(record, "title")))
++            .or_else(|| non_empty(text(record, "name")));
++        let image = non_empty(text(meta, "cover"))
++            .or_else(|| non_empty(text(meta, "header")))
++            .or_else(|| non_empty(text(record, "cover")));
 +        let percent = if total > 0 { ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0) } else { 0.0 };
-+        out.push(LauncherDownload { id: format!("kryoto:{slug}"), state, percent, downloaded, total, speed });
++        out.push(LauncherDownload { id: format!("kryoto:{slug}"), title, image, state, percent, downloaded, total, speed });
 +    }
 +    out
 +}
 +
-+fn ascendara_active_download(source_id: &str, game_json: &Value) -> Option<LauncherDownload> {
++fn ascendara_active_download(source_id: &str, folder_name: &str, game_json: &Value) -> Option<LauncherDownload> {
 +    let work = field(game_json, "downloadingData");
 +    if !work.is_object() { return None; }
 +    let state = if yes(field(work, "extracting")) || yes(field(work, "verifying")) || yes(field(work, "updating")) {
@@ -528,7 +552,9 @@ index 246f355..dc4cfe0 100644
 +        as_f64_num(field(work, "progressCompleted"))
 +    }.unwrap_or(0.0).clamp(0.0, 100.0);
 +    let speed = parse_speed_bytes(text(work, "progressDownloadSpeeds"));
-+    Some(LauncherDownload { id: format!("ascendara:{source_id}"), state, percent, downloaded: 0, total: 0, speed })
++    let title = non_empty(text(game_json, "game")).or_else(|| non_empty(folder_name));
++    let image = non_empty(text(game_json, "cover")).or_else(|| non_empty(text(game_json, "header")));
++    Some(LauncherDownload { id: format!("ascendara:{source_id}"), title, image, state, percent, downloaded: 0, total: 0, speed })
 +}
 +
 +fn read_all_active_downloads() -> Vec<LauncherDownload> {
@@ -551,11 +577,56 @@ index 246f355..dc4cfe0 100644
 +                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
 +                let Some(game) = json(&path.join(format!("{name}.ascendara.json"))).ok().flatten() else { continue };
 +                let id = format!("{:016x}", stable(&name.to_lowercase()));
-+                if let Some(dl) = ascendara_active_download(&id, &game) { out.push(dl); }
++                if let Some(dl) = ascendara_active_download(&id, name, &game) { out.push(dl); }
 +            }
 +        }
 +    }
 +    out
++}
++
++fn is_launcher_game_installed_on_disk(id: &str) -> bool {
++    if let Some(source_id) = id.strip_prefix("ascendara:") {
++        let Some(data) = roaming("ascendara") else { return false };
++        for root in ascendara_folders(&data).into_iter().flatten() {
++            let Ok(entries) = std::fs::read_dir(&root) else { continue };
++            for entry in entries.flatten() {
++                let path = entry.path();
++                if !path.is_dir() { continue; }
++                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
++                if format!("{:016x}", stable(&name.to_lowercase())) != source_id { continue; }
++                let Some(game) = json(&path.join(format!("{name}.ascendara.json"))).ok().flatten() else { continue };
++                let exe = text(&game, "executable");
++                let has_exe = !exe.is_empty() && (Path::new(&exe).is_file() || path.join(&exe).is_file());
++                let still_downloading = field(&game, "downloadingData").is_object();
++                return has_exe || (!still_downloading && !yes(field(&game, "deleted")));
++            }
++        }
++        return false;
++    }
++    if let Some(slug) = id.strip_prefix("kryoto:") {
++        let Some(data) = roaming("to.kryo.desktop") else { return false };
++        let value = extra(&data.join("downloads.json"));
++        return value.as_array().into_iter().flatten().any(|record| {
++            let matches = kryoto_key(text(record, "slug")).or_else(|| kryoto_key(text(record, "gameId")))
++                .is_some_and(|key| key == slug);
++            matches && text(record, "status").eq_ignore_ascii_case("installed")
++        });
++    }
++    if id.starts_with("hydra:") {
++        let Some(data) = hydra_data().filter(|data| data.join("hydra-db").join("CURRENT").is_file()) else { return false };
++        let Ok(entries) = super::level_db::read(&data.join("hydra-db"), &[b"!games!"]) else { return false };
++        return entries.iter().any(|(key, value)| {
++            if !key.starts_with(b"!games!") { return false; }
++            let Ok(row) = serde_json::from_slice::<Value>(value) else { return false };
++            let shop = text(&row, "shop");
++            let object = text(&row, "objectId");
++            if shop.is_empty() || object.is_empty() { return false; }
++            if hydra_game_id(shop, object) != id { return false; }
++            let exe = text(&row, "executablePath");
++            !exe.is_empty() && Path::new(exe).is_file()
++        });
++    }
++    false
 +}
 +
 +#[cfg(windows)]
@@ -575,10 +646,15 @@ index 246f355..dc4cfe0 100644
 +            }
 +            for (id, old) in &previous {
 +                if !next.contains_key(id) {
-+                    let installed = app.try_state::<crate::store::AppState>()
++                    let cached_installed = app.try_state::<crate::store::AppState>()
 +                        .is_some_and(|state| state.cache.lock().unwrap().library.iter().any(|g| g.id == *id && g.installed));
++                    let installed = cached_installed
++                        || is_launcher_game_installed_on_disk(id)
++                        || (old.state == "installing" && old.percent >= 95.0);
 +                    let terminal = LauncherDownload {
 +                        id: id.clone(),
++                        title: old.title.clone(),
++                        image: old.image.clone(),
 +                        state: if installed { "done" } else { "canceled" },
 +                        percent: if installed { 100.0 } else { old.percent },
 +                        downloaded: old.downloaded,
@@ -765,7 +841,7 @@ index 246f355..dc4cfe0 100644
  /// A file as JSON; None when it isn't there.
  pub(crate) fn json(path: &Path) -> Result<Option<Value>, String> {
      let told = |error: &dyn std::fmt::Display| format!("{}: {error}", path.file_name().unwrap_or_default().to_string_lossy());
-@@ -306,24 +790,192 @@ fn pictures(own: &[&str], folder: &Path, used: &mut bool) -> Vec<String> {
+@@ -306,24 +866,192 @@ fn pictures(own: &[&str], folder: &Path, used: &mut bool) -> Vec<String> {
  
  // ---- Achievements of games played outside Steam ---------------------------------------------------
  
@@ -791,7 +867,8 @@ index 246f355..dc4cfe0 100644
 +fn truthy_flag(value: &str) -> bool {
 +    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 +}
-+
+ 
+-/// What was unlocked, from the first of `folders` that has it.
 +/// Parses CODEX, RUNE and OnlineFix achievement INI files (`[NAME]` sections with
 +/// `Achieved=1`/`achieved=true` and optional unlock timestamp).
 +fn parse_ini_unlocks(text: &str) -> Earned {
@@ -862,8 +939,7 @@ index 246f355..dc4cfe0 100644
 +        if entry.is_none() { *entry = at; }
 +    }
 +}
- 
--/// What was unlocked, from the first of `folders` that has it.
++
 +/// What was unlocked for `app`, merged across all matching emulator save files.
  fn earned(app: u32, folders: &[PathBuf]) -> Option<Earned> {
 -    folders.iter().find_map(|folder| {
@@ -969,7 +1045,7 @@ index 246f355..dc4cfe0 100644
  }
  
  pub(crate) fn listed(definitions: &[Value], earned: &Earned) -> Vec<Achievement> {
-@@ -415,6 +1067,7 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
+@@ -415,6 +1143,7 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
          let coded = |text: &str| percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string();
          let id: String = format!("{shop}-{object}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
          let mut row = Game::new("hydra", id, title, Launch::Uri { uri: format!("hydralauncher://run?shop={}&objectId={}", coded(shop), coded(object)) });
@@ -977,7 +1053,7 @@ index 246f355..dc4cfe0 100644
          row.installed = false;
          let path = PathBuf::from(text(&game, "executablePath"));
          let program = program(&path);
-@@ -455,9 +1108,100 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
+@@ -455,9 +1184,100 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
  
  // ---- Kryoto ---------------------------------------------------------------------------------------
  
@@ -1079,7 +1155,7 @@ index 246f355..dc4cfe0 100644
  }
  
  /// The folder the player keeps their unlocks in, instead of their account.
-@@ -489,6 +1233,7 @@ fn kryoto_games(data: &Path, saves: &[PathBuf]) -> Result<Vec<Found>, String> {
+@@ -489,6 +1309,7 @@ fn kryoto_games(data: &Path, saves: &[PathBuf]) -> Result<Vec<Found>, String> {
          // A game it lists for another launcher is that launcher's: Aster has it from there.
          if !plain || title.is_empty() || yes(field(game, "hidden")) || !text(game, "launcher").is_empty() { return None; }
          let mut row = Game::new("kryoto", id, title, Launch::Uri { uri: format!("kryoto://library/{id}") });
@@ -1087,7 +1163,7 @@ index 246f355..dc4cfe0 100644
          row.installed = false;
          let folder = PathBuf::from(text(game, "installDir"));
          let entries = field(game, "entries").as_array().map_or(&[][..], Vec::as_slice);
-@@ -511,7 +1256,7 @@ fn kryoto_games(data: &Path, saves: &[PathBuf]) -> Result<Vec<Found>, String> {
+@@ -511,7 +1332,7 @@ fn kryoto_games(data: &Path, saves: &[PathBuf]) -> Result<Vec<Found>, String> {
          let app = steam_app(field(game, "steamAppid")).or_else(|| ["cover", "hero", "header", "logo"].iter().find_map(|key| {
              let (_, rest) = text(game, key).split_once("/apps/")?;
              steam_app(&rest.split('/').next()?.into())
@@ -1096,7 +1172,7 @@ index 246f355..dc4cfe0 100644
          about_steam(&mut row, app);
          let (mut list, mut unlocked) = (Vec::new(), None);
          if let Some(app) = app {
-@@ -572,12 +1317,160 @@ pub(crate) fn starts_for_the_game(game: &Game) -> bool {
+@@ -572,12 +1393,160 @@ pub(crate) fn starts_for_the_game(game: &Game) -> bool {
          if Path::new(path).file_name().is_some_and(|name| name.eq_ignore_ascii_case(HANDLER)))
  }
  
@@ -1260,7 +1336,7 @@ index 246f355..dc4cfe0 100644
      // With the games folder that lists it, for one the player added.
      let mut rows: Vec<(Value, PathBuf, Option<&PathBuf>)> = Vec::new();
      let mut skipped = None;
-@@ -630,6 +1523,7 @@ fn ascendara_games(folders: &[PathBuf], handler: Option<&Path>) -> Reading {
+@@ -630,6 +1599,7 @@ fn ascendara_games(folders: &[PathBuf], handler: Option<&Path>) -> Reading {
          if !ids.insert(key.clone()) { key = own.to_lowercase(); }
          let mut row = Game::new("ascendara", format!("{:016x}", stable(&key)), title.as_str(), Launch::Exe {
              path: starts.to_string_lossy().into_owned(), args, cwd: starts.parent().map(|folder| folder.to_string_lossy().into_owned()) });
@@ -1268,7 +1344,7 @@ index 246f355..dc4cfe0 100644
          installed_at(&mut row, program);
          if !custom { row.install_dir = Some(folder.to_string_lossy().into_owned()); }
          // Its files are being changed: it waits, and Ascendara shows how far it is.
-@@ -650,21 +1544,44 @@ fn ascendara_games(folders: &[PathBuf], handler: Option<&Path>) -> Reading {
+@@ -650,21 +1620,44 @@ fn ascendara_games(folders: &[PathBuf], handler: Option<&Path>) -> Reading {
          } }
          let mut watcher = field(&game, "achievementWatcher").clone();
          if watcher.is_null() { watcher = extra(&folder.join("achievements.ascendara.json")); }
@@ -1317,7 +1393,7 @@ index 246f355..dc4cfe0 100644
      }).collect();
      Ok((found, skipped))
  }
-@@ -737,6 +1654,8 @@ mod tests {
+@@ -737,6 +1730,8 @@ mod tests {
          assert_eq!(silksong.list.iter().map(|one| (one.name.as_str(), one.unlocked, one.secret)).collect::<Vec<_>>(), [("One", true, false), ("Two", false, true)]);
          assert!(!found[1].game.installed && found[1].list.is_empty() && found[1].total == Some(9));
          assert!(matches!(&found[1].game.launch, Launch::Uri { uri } if uri == "hydralauncher://run?shop=epic&objectId=a%20b"));
@@ -1326,7 +1402,7 @@ index 246f355..dc4cfe0 100644
      }
  
      #[test]
-@@ -831,7 +1750,7 @@ mod tests {
+@@ -831,7 +1826,7 @@ mod tests {
          let own = put(root.0.join("else/own.exe"), "");
          put(games.join("games.json"), json!({"games": [{"game": "Own", "executable": own}, {"game": "Left", "executable": own, "_isDeleted": true}]}));
          let handler = root.0.join(HANDLER);
@@ -1335,7 +1411,7 @@ index 246f355..dc4cfe0 100644
          assert!(skipped.is_none());
          assert_eq!(found.iter().map(|row| row.game.name.as_str()).collect::<Vec<_>>(), ["Portal", "Own"]);
          let portal = &found[0];
-@@ -840,7 +1759,7 @@ mod tests {
+@@ -840,7 +1835,7 @@ mod tests {
          assert!(starts_for_the_game(&portal.game));
          let args = |row: &Found| match &row.game.launch { Launch::Exe { args, .. } => args[1..].to_vec(), _ => Vec::new() };
          assert_eq!((args(&found[0]), args(&found[1])), (vec!["0".to_owned(), "--shortcut".into()], vec!["1".to_owned(), "--shortcut".into()]));
@@ -1344,7 +1420,7 @@ index 246f355..dc4cfe0 100644
          assert!(!starts_for_the_game(&alone[0].game) && alone[0].game.id == portal.game.id);
          // Another program, or an update under way, and it is the same game.
          put(games.join("Portal/portal2.exe"), "");
-@@ -848,14 +1767,206 @@ mod tests {
+@@ -848,14 +1843,206 @@ mod tests {
          let cover = put(root.0.join("more/games/Own Two.ascendara.png"), "");
          let own_two = put(root.0.join("else/two.exe"), "");
          put(root.0.join("more/games.json"), json!({"games": [{"game": "Own Two", "executable": own_two}]}));
@@ -1546,11 +1622,11 @@ index 246f355..dc4cfe0 100644
 +        assert_eq!((k[0].id.as_str(), k[0].state, k[0].percent), ("kryoto:hytale", "downloading", 25.0));
 +        assert_eq!((k[1].id.as_str(), k[1].state, k[1].percent, k[1].speed), ("kryoto:unpack", "installing", 75.0, Some(900)));
 +
-+        let a = ascendara_active_download("abc123", &json!({
++        let a = ascendara_active_download("abc123", "Silksong", &json!({
 +            "downloadingData": {"downloading": true, "progressCompleted": "42.50", "progressDownloadSpeeds": "10.5 MB/s"}
 +        })).unwrap();
 +        assert_eq!((a.id.as_str(), a.state, a.percent, a.speed), ("ascendara:abc123", "downloading", 42.5, Some(10_500_000)));
-+        assert!(ascendara_active_download("abc123", &json!({})).is_none());
++        assert!(ascendara_active_download("abc123", "Silksong", &json!({})).is_none());
 +        assert_eq!(parse_speed_bytes("512 KB/s"), Some(512_000));
 +    }
  }
@@ -1732,8 +1808,23 @@ index 1be4aed..e4f7d0e 100644
  }
  
  export const RETRO_HOMEPAGE = "https://retroachievements.org/";
+diff --git a/src/activityRows.ts b/src/activityRows.ts
+index 4d8d324..d092047 100644
+--- a/src/activityRows.ts
++++ b/src/activityRows.ts
+@@ -54,8 +54,8 @@ export function useActivityRows(): ActivityRow[] {
+     }
+     rows.push({
+       id: `install:${install.id}`, kind: "install", gameId: game?.id, state,
+-      icon: "install-start", image: game?.art.squareCover?.[0] ?? game?.art.cover[0],
+-      title: game?.name ?? t("Install"), secondary: hold === "paused" ? t("Paused while a game is running")
++      icon: "install-start", image: game?.art.squareCover?.[0] ?? game?.art.cover[0] ?? install.image,
++      title: game?.name ?? install.title ?? t("Install"), secondary: hold === "paused" ? t("Paused while a game is running")
+         : hold === "idle" ? t("No progress while a game is running")
+         : waitingForUpdate && !install.queuePosition ? t("Update queued") : (game && launcherInstallStatus(game, install)) ?? installLabel(install),
+       // No speed while the store checks files or waits to try again: nothing is coming down.
 diff --git a/src/types.ts b/src/types.ts
-index 1a329c9..28daa8f 100644
+index 1a329c9..ee33f7e 100644
 --- a/src/types.ts
 +++ b/src/types.ts
 @@ -40,6 +40,8 @@ export interface Game {
@@ -1745,7 +1836,17 @@ index 1a329c9..28daa8f 100644
    art: Art;
    customCover?: boolean;
    steamAppId?: number | null;
-@@ -504,4 +506,3 @@ export interface Power {
+@@ -198,6 +200,9 @@ export interface InstallProgress {
+   /** Bytes per second, worked out here from one report to the next. */
+   speed?: number;
+   at?: number;
++  /** Optional fallback title & cover for external launcher downloads not yet in the library. */
++  title?: string;
++  image?: string;
+   error?: string | null;
+   /** Stable code of `error` (src-tauri/src/failure.rs), e.g. "steam.license_revoked". Decide on this, never on the words. */
+   errorCode?: string;
+@@ -504,4 +509,3 @@ export interface Power {
    percent?: number | null;
    charging: boolean;
  }

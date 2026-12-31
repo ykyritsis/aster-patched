@@ -9,7 +9,8 @@ jobs:
     timeout-minutes: 100
     env:
       CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '64'
       CARGO_BUILD_JOBS: '4'
       TAURI_CONFIG: '{"bundle":{"resources":[]}}'
     steps:
@@ -26,29 +27,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - run: git apply ../collection/patches/00-selection.patch
+      - name: Apply patches in order
+        shell: bash
         working-directory: upstream
-      - run: git apply ../collection/patches/06-ally-game-bar.patch
-        working-directory: upstream
-      - run: git apply ../collection/patches/07-launcher-handoff.patch
-        working-directory: upstream
-      - run: git apply ../collection/patches/08-ally-companion.patch
-        working-directory: upstream
-      - run: git apply ../collection/patches/09-ally-xbox-hold.patch
-        working-directory: upstream
-      - run: git apply ../collection/patches/10-apps-launchers.patch
-        working-directory: upstream
-      - run: git apply ../collection/patches/11-steam-big-picture-guard.patch
-        working-directory: upstream
-      - run: git apply ../collection/patches/12-vertical-cover-no-square.patch
-        working-directory: upstream
-      - run: git apply ../collection/patches/13-launcher-polish.patch
-        working-directory: upstream
+        run: |
+          for p in ../collection/patches/*.patch; do
+            echo "Applying $p"
+            git apply "$p"
+          done
       - uses: actions/cache@v4
         id: binary
         with:
           path: upstream/src-tauri/target/release/aster.exe
-          key: windows-x64-f452b570-v1-${{ hashFiles('collection/patches/00-selection.patch', 'collection/patches/06-ally-game-bar.patch', 'collection/patches/07-launcher-handoff.patch', 'collection/patches/08-ally-companion.patch', 'collection/patches/09-ally-xbox-hold.patch', 'collection/patches/10-apps-launchers.patch', 'collection/patches/11-steam-big-picture-guard.patch', 'collection/patches/12-vertical-cover-no-square.patch', 'collection/patches/13-launcher-polish.patch') }}
+          key: windows-x64-f452b570-v2-${{ hashFiles('collection/patches/*.patch') }}
       - if: steps.binary.outputs.cache-hit != 'true'
         run: npm ci
         working-directory: upstream
@@ -94,5 +85,5 @@ jobs:
           gh release create "1.4.0-patched-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Aster Patched 1.4.0 · Windows x64 · build $GITHUB_RUN_NUMBER" \
-            --notes "Download Aster-patched-1.4.0.zip below. Extract all files. Quit Aster. Restore an older patch with its original Restore.bat first. Run Install.bat as administrator and choose A or numbers. Unofficial, unsigned build for Aster 1.4.0." \
+            --notes "Download Aster-patched-1.4.0.zip under Assets, extract all files, quit Aster, and double-click Install.bat." \
             Aster-patched-1.4.0.zip SHA256SUMS.txt
