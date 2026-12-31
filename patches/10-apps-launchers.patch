@@ -1,7 +1,16 @@
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index c1d138a..60b60f8 100644
+index c1d138a..80977a4 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
+@@ -452,7 +452,7 @@ fn snapshot_inner(state: &AppState, include_covers: bool) -> Vec<Game> {
+     let custom: std::collections::HashSet<_> = linked_folders::visible_custom(&user).map(|entry| entry.id.as_str()).collect();
+     games.retain(|game| {
+         if game.source == "xbox" && matches!(&game.launch, model::Launch::Uri { uri } if uri.rsplit_once('!').is_some_and(|(_, id)| gamepass::stub_app(id))) { return false; }
+-        if game.id.starts_with("app:") { return apps.contains(&game.source_id); }
++        if game.id.starts_with("app:") { return game.source == "launcher" || apps.contains(&game.source_id); }
+         if game.id.starts_with("custom:") { return custom.contains(game.source_id.as_str()); }
+         true
+     });
 @@ -688,6 +688,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
      }
      let edge = apps::edge();
@@ -10,6 +19,15 @@ index c1d138a..60b60f8 100644
      scan.asset_dirs.extend(shown.iter().filter_map(|a| a.location.as_ref().map(std::path::PathBuf::from)));
      scan.asset_dirs.push(icons);
      allow_assets(app, &scan.asset_dirs);
+@@ -765,7 +766,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
+         let mut included = std::collections::HashSet::new();
+         let current_apps: std::collections::HashSet<_> = user.apps.iter().map(apps::AppEntry::id).collect();
+         scan.games.retain_mut(|game| {
+-            if game.id.starts_with("app:") { return current_apps.contains(&game.source_id); }
++            if game.id.starts_with("app:") { return game.source == "launcher" || current_apps.contains(&game.source_id); }
+             if game.source != "custom" || game.is_app() { return true; }
+             let Some(entry) = custom.get(game.source_id.as_str()) else { return false };
+             if entry.rom_path.is_some() && game.emulated_title_path == entry.rom_path {
 diff --git a/src-tauri/src/apps.rs b/src-tauri/src/apps.rs
 index 52ebbd0..f5fc851 100644
 --- a/src-tauri/src/apps.rs
