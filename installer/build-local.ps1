@@ -44,7 +44,7 @@ if ($rust.Host -ne 'x86_64-pc-windows-msvc' -or $rust.Version -lt [version]'1.10
 $root = Split-Path $PSScriptRoot
 $work = Join-Path $root 'local-build'
 $rev = 'f452b5703689ad9f461e12cdbff5f66e0a17eb35'
-$patches = '00-selection.patch','06-ally-game-bar.patch','07-launcher-handoff.patch','08-ally-companion.patch','09-ally-xbox-hold.patch' | ForEach-Object { Join-Path $root "patches/$_" }
+$patches = '00-selection.patch','06-ally-game-bar.patch','07-launcher-handoff.patch','08-ally-companion.patch','09-ally-xbox-hold.patch','10-apps-launchers.patch','11-steam-big-picture-guard.patch' | ForEach-Object { Join-Path $root "patches/$_" }
 $key = ($patches | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash.Substring(0,16) }) -join '-'
 $src = Join-Path $work "src-$($rev.Substring(0,10))-$key"
 $env:CARGO_TARGET_DIR = Join-Path $work 'target'

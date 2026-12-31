@@ -1,0 +1,186 @@
+diff --git a/src-tauri/src/launcher_windows.rs b/src-tauri/src/launcher_windows.rs
+index 7d482d8..8c8d272 100644
+--- a/src-tauri/src/launcher_windows.rs
++++ b/src-tauri/src/launcher_windows.rs
+@@ -176,11 +176,16 @@ fn cleanup_actions(restore: Option<Action>, status: bool, ea_exit: bool) -> Opti
+ 
+ /// Andrea, 21 Dec: Steam can simply go to the tray, it does not have to stay on the taskbar. Its own close button
+ /// does exactly that for the library and shuts Friends and offers, with Steam still running. The launch status
+-/// and Big Picture are only minimized: closing them would mean something else to Steam.
++/// and Big Picture are only minimized here: Big Picture is exited separately via `steam://close/bigpicture`
++/// so it stops reading controller input in the background without closing Steam itself.
+ fn steam_put_away(title: &str) -> Action {
+     if title.trim() == "Steam" || crate::launch_curtain::steam_startup_title(title) { Action::Close } else { Action::Minimize }
+ }
+ 
++pub(crate) fn is_big_picture_title(title: &str) -> bool {
++    title.trim().eq_ignore_ascii_case("Steam Big Picture Mode")
++}
++
+ #[test]
+ fn steam_goes_to_the_tray_but_its_launch_status_is_never_closed() {
+     assert_eq!(steam_put_away("Steam"), Action::Close);
+@@ -456,6 +461,7 @@ impl Snapshot {
+     fn finish(self, id: &str, renderer: HWND, renderer_pids: [u32; 2], running: &[Running], game_in_front: impl Fn() -> bool) {
+         let Some((source, _)) = id.split_once(':') else { return; };
+         if matches!(self.client, Client::Steam) { quiet_steam_from(id); }
++        keep_big_picture_away(running);
+         // Which of the client's windows were in the tray before the launch: after the game they go back there.
+         let tray: HashSet<Identity> = self.before.iter().filter(|(_, restore)| **restore == Some(Action::Hide))
+             .map(|(identity, _)| *identity).collect();
+@@ -799,11 +805,110 @@ fn keep_steam_away(running: &[Running]) {
+         if !steam_window_put_away(shown, window.owner, shown && passive_steam_window(handle), window.handle == front, tries) {
+             continue;
+         }
++        if is_big_picture_title(&window.title) { continue; }
+         quiet.tries.insert(window.identity(), tries + 1);
+         request(&window, steam_put_away(&window.title), "steam", "during-game");
+     }
+ }
+ 
++const BIG_PICTURE_TRIES: u32 = 3;
++const BIG_PICTURE_COOLDOWN: Duration = Duration::from_secs(4);
++
++#[derive(Default)]
++struct BigPictureGuard {
++    last_attempt: Option<Instant>,
++    tries: HashMap<Identity, u32>,
++}
++
++static BIG_PICTURE_GUARD: LazyLock<Mutex<BigPictureGuard>> = LazyLock::new(Default::default);
++
++fn should_close_big_picture(
++    now: Instant,
++    last_attempt: Option<Instant>,
++    is_big_picture: bool,
++    in_front: bool,
++    owner: isize,
++    tries: u32,
++) -> bool {
++    is_big_picture
++        && !in_front
++        && owner == 0
++        && tries < BIG_PICTURE_TRIES
++        && last_attempt.is_none_or(|at| now.saturating_duration_since(at) >= BIG_PICTURE_COOLDOWN)
++}
++
++fn request_exit_big_picture(window: &Window, stage: &str) -> bool {
++    use std::os::windows::process::CommandExt;
++    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
++    if !crate::app_controller::input_desktop_matches() || !window.can_move() { return false; }
++    if Window::read(window.handle as HWND, true).as_ref() != Some(window)
++        || !is_big_picture_title(&window.title) {
++        return false;
++    }
++    let Some(client) = crate::library::steam::steam_client() else { return false; };
++    let mut command = std::process::Command::new(&client);
++    if let Some(parent) = client.parent() { command.current_dir(parent); }
++    command.arg("-silent").arg("steam://close/bigpicture").creation_flags(CREATE_NO_WINDOW);
++    let sent = command.spawn().is_ok();
++    crate::log::info(&format!("steam big picture: stage={stage} exit requested via steam://close/bigpicture={sent}"));
++    sent
++}
++
++/// Closes Steam Big Picture Mode whenever it is open in the background or minimized while
++/// any game started from Aster is running, so it cannot steal XInput/controller input.
++fn keep_big_picture_away(running: &[Running]) {
++    if running.is_empty() {
++        let mut guard = BIG_PICTURE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
++        guard.tries.clear();
++        return;
++    }
++    let front = unsafe { GetForegroundWindow() } as isize;
++    let now = Instant::now();
++    let candidate = {
++        let mut guard = BIG_PICTURE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
++        let mut picked = None;
++        for window in windows(&Client::Steam, true) {
++            if !is_big_picture_title(&window.title) { continue; }
++            let tries = guard.tries.get(&window.identity()).copied().unwrap_or(0);
++            if should_close_big_picture(now, guard.last_attempt, true, window.handle == front, window.owner, tries) {
++                guard.last_attempt = Some(now);
++                guard.tries.insert(window.identity(), tries + 1);
++                picked = Some(window);
++                break;
++            }
++        }
++        picked
++    };
++    if let Some(window) = candidate {
++        request_exit_big_picture(&window, "during-game");
++    }
++}
++
++/// Called after Aster reclaims focus from Steam Big Picture on a Guide/Home press.
++pub(crate) fn close_big_picture_after_home(hwnd: isize) {
++    let handle = hwnd as HWND;
++    if handle.is_null() { return; }
++    let Some(window) = Window::read(handle, true) else { return; };
++    if !is_big_picture_title(&window.title) { return; }
++    if !exe_of(window.process).is_some_and(|path| Client::Steam.matches(&path)) { return; }
++    let front = unsafe { GetForegroundWindow() } as isize;
++    let now = Instant::now();
++    let allowed = {
++        let mut guard = BIG_PICTURE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
++        let tries = guard.tries.get(&window.identity()).copied().unwrap_or(0);
++        if should_close_big_picture(now, guard.last_attempt, true, window.handle == front, window.owner, tries) {
++            guard.last_attempt = Some(now);
++            guard.tries.insert(window.identity(), tries + 1);
++            true
++        } else {
++            false
++        }
++    };
++    if allowed {
++        request_exit_big_picture(&window, "home-conflict");
++    }
++}
++
+ pub(super) fn game_closed(id: &str, ubisoft: bool, from_aster: bool) {
+     if id.starts_with("steam:") {
+         if let Some(quiet) = STEAM_QUIET.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+@@ -915,6 +1020,7 @@ pub(super) fn close_finished(running: &[Running]) -> bool {
+     if !crate::app_controller::input_desktop_matches() { return false; }
+     hide_ubisoft_sync(running);
+     keep_steam_away(running);
++    keep_big_picture_away(running);
+     let returned = put_away_partner_front(running);
+     let mut closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+     closed.retain(|source, cleanup| {
+@@ -957,6 +1063,22 @@ mod tests {
+         assert!(!new_steam_status(&Window { class: "#32770".into(), ..window }, &empty));
+     }
+ 
++    #[test]
++    fn background_big_picture_closes_during_any_game_but_never_in_front() {
++        assert!(is_big_picture_title("Steam Big Picture Mode"));
++        assert!(is_big_picture_title("  steam big picture mode  "));
++        assert!(!is_big_picture_title("Steam"));
++        assert!(!is_big_picture_title("Steam Friends"));
++        let now = Instant::now();
++        assert!(should_close_big_picture(now, None, true, false, 0, 0));
++        assert!(!should_close_big_picture(now, None, true, true, 0, 0));
++        assert!(!should_close_big_picture(now, None, true, false, 7, 0));
++        assert!(!should_close_big_picture(now, None, false, false, 0, 0));
++        assert!(!should_close_big_picture(now, None, true, false, 0, BIG_PICTURE_TRIES));
++        assert!(!should_close_big_picture(now, Some(now), true, false, 0, 0));
++        assert!(should_close_big_picture(now + BIG_PICTURE_COOLDOWN, Some(now), true, false, 0, 1));
++    }
++
+     #[test]
+     fn ubisoft_sync_hides_only_known_progress_titles() {
+         for title in ["Ubisoft Connect", "UPLAY", "Ubisoft Connect PC",
+diff --git a/src-tauri/src/guide.rs b/src-tauri/src/guide.rs
+index 300cc6c..947b976 100644
+--- a/src-tauri/src/guide.rs
++++ b/src-tauri/src/guide.rs
+@@ -4363,6 +4363,9 @@ mod native {
+             let restored = unsafe { SetForegroundWindow(original) != 0 || GetForegroundWindow() == original }
+                 || (is_main_window(app, original) && focus_from_guide_gesture(original, front));
+             crate::log::info(&format!("Home Steam activation before panel: restored={restored}"));
++            if restored && crate::launcher::launch_windows::is_big_picture_title(&crate::launcher::window_title(front)) {
++                crate::launcher::launch_windows::close_big_picture_after_home(front as isize);
++            }
+         }
+         show(app, dashboard, false);
+         if dashboard { guard_task_view_after_hold(app.clone()); }

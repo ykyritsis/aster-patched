@@ -1,5 +1,5 @@
 diff --git a/src-tauri/src/guide.rs b/src-tauri/src/guide.rs
-index 300cc6c..139364b 100644
+index 300cc6c..bb26715 100644
 --- a/src-tauri/src/guide.rs
 +++ b/src-tauri/src/guide.rs
 @@ -22,6 +22,23 @@ static PAD_CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -61,14 +61,14 @@ index 300cc6c..139364b 100644
              let (mut held, last) = HELD.get();
              // Windows repeats a held key within a second: after longer, its release was missed.
              if down && time.wrapping_sub(last) > 1200 { held = None; }
-@@ -4272,9 +4298,64 @@ mod native {
+@@ -4272,9 +4298,80 @@ mod native {
  
      // Steam also receives the physical button. A passive Steam window may activate
      // between button down and button up, or just after the panel becomes visible.
 +    fn is_task_view_class_and_title(class_name: &str, title: &str) -> bool {
 +        class_name.eq_ignore_ascii_case("MultitaskingViewFrame")
 +            || (class_name.eq_ignore_ascii_case("XamlExplorerHostIslandWindow")
-+                && title.to_ascii_lowercase().contains("task view"))
++                && (title.trim().is_empty() || title.to_ascii_lowercase().contains("task view")))
 +    }
 +
 +    fn is_task_view_window(hwnd: HWND) -> bool {
@@ -98,22 +98,38 @@ index 300cc6c..139364b 100644
 +
 +    /// Windows 11 25H2+ / ROG Xbox Ally intercepts a held Xbox button (~650-1000 ms) to open
 +    /// Task View. Watch briefly after a Guide hold fires; if Task View took the foreground
-+    /// (bypassing our keyboard hook), dismiss it with Escape and bring Aster's dashboard forward.
++    /// (bypassing our keyboard hook), dismiss it with Escape and refocus Aster's Task View
++    /// without toggling it closed back to Aster Home.
 +    fn guard_task_view_after_hold(app: AppHandle) {
-+        super::mark_guide_hold(1800);
++        super::mark_guide_hold(2200);
 +        let _ = std::thread::Builder::new().name("task-view-guard".into()).spawn(move || {
-+            let deadline = Instant::now() + Duration::from_millis(1800);
++            let deadline = Instant::now() + Duration::from_millis(2200);
 +            while Instant::now() < deadline {
 +                let front = unsafe { GetForegroundWindow() };
 +                if is_task_view_window(front) {
-+                    dismiss_task_view_key();
++                    if unsafe { GetForegroundWindow() == front } {
++                        dismiss_task_view_key();
++                    }
 +                    std::thread::sleep(Duration::from_millis(90));
 +                    let handle = app.clone();
-+                    let _ = app.run_on_main_thread(move || show(&handle, true, false));
-+                    crate::log::info("Home held: dismissed Windows Task View and restored Aster dashboard");
++                    let _ = app.run_on_main_thread(move || {
++                        let already_dashboard = PRESENTATION.lock().unwrap().is_some_and(|p| p.dashboard);
++                        if already_dashboard {
++                            if let Some(window) = handle.get_window("main") {
++                                crate::launcher::to_front(&handle);
++                                if let Ok(hwnd) = window.hwnd() {
++                                    unsafe { SetForegroundWindow(hwnd.0); }
++                                }
++                            }
++                            crate::log::info("Home held: dismissed Windows Task View and refocused Aster dashboard");
++                        } else {
++                            show(&handle, true, false);
++                            crate::log::info("Home held: dismissed Windows Task View and opened Aster dashboard");
++                        }
++                    });
 +                    return;
 +                }
-+                std::thread::sleep(Duration::from_millis(60));
++                std::thread::sleep(Duration::from_millis(40));
 +            }
 +        });
 +    }
@@ -127,7 +143,7 @@ index 300cc6c..139364b 100644
          };
          let front = unsafe { GetForegroundWindow() };
          let conflict = steam_took_home(app, origin, front);
-@@ -4286,6 +4367,7 @@ mod native {
+@@ -4286,6 +4383,7 @@ mod native {
              crate::log::info(&format!("Home Steam activation before panel: restored={restored}"));
          }
          show(app, dashboard, false);
@@ -135,3 +151,17 @@ index 300cc6c..139364b 100644
          super::steam_home::check(app, origin.game, conflict);
  
          // Windows may refuse to activate the game before Aster owns the
+@@ -4398,7 +4496,12 @@ mod native {
+                 return;
+             }
+         }
+-        let foreground = unsafe { GetForegroundWindow() };
++        let mut foreground = unsafe { GetForegroundWindow() };
++        if dashboard && is_task_view_window(foreground) {
++            dismiss_task_view_key();
++            std::thread::sleep(Duration::from_millis(80));
++            foreground = unsafe { GetForegroundWindow() };
++        }
+         if !dashboard && crate::notice_overlay::request_options(app, foreground) { return; }
+         if !dashboard && crate::launcher::xbox_game_bar(app, foreground) {
+             if crate::app_controller::open_game_bar(foreground) { return; }
