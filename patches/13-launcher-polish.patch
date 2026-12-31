@@ -1,0 +1,213 @@
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 80977a4..783f215 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -3491,6 +3491,9 @@ async fn remove_library_entry_and_snapshot(app: AppHandle, id: String, prefix: &
+ /// Takes an app off the Apps tab for good: a known one doesn't come back by itself.
+ #[tauri::command]
+ async fn remove_app(app: AppHandle, id: String) -> Result<Vec<Game>, String> {
++    if id.starts_with("app:launcher-") {
++        return Err("Built-in launchers cannot be removed".into());
++    }
+     remove_library_entry_and_snapshot(app, id, "app:").await
+ }
+ 
+diff --git a/src-tauri/src/library/launchers.rs b/src-tauri/src/library/launchers.rs
+index dc4cfe0..4a39733 100644
+--- a/src-tauri/src/library/launchers.rs
++++ b/src-tauri/src/library/launchers.rs
+@@ -309,6 +309,8 @@ fn save_cached_schema(appid: u32, list: &[Achievement]) {
+ #[derive(Clone, Debug, PartialEq)]
+ struct LauncherDownload {
+     id: String,
++    title: Option<String>,
++    image: Option<String>,
+     state: &'static str,
+     percent: f64,
+     downloaded: u64,
+@@ -326,6 +328,12 @@ impl LauncherDownload {
+             "total": self.total,
+             "at": now_secs() * 1000,
+         });
++        if let Some(title) = self.title.as_deref().filter(|s| !s.is_empty()) {
++            out["title"] = Value::from(title);
++        }
++        if let Some(image) = self.image.as_deref().filter(|s| !s.is_empty()) {
++            out["image"] = Value::from(image);
++        }
+         if let Some(speed) = self.speed {
+             out["speed"] = Value::from(speed);
+         }
+@@ -404,12 +412,21 @@ fn hydra_active_downloads(entries: &super::level_db::Entries) -> Vec<LauncherDow
+             .or_else(|| (total > 0).then(|| (downloaded as f64 / total as f64) * 100.0))
+             .unwrap_or(0.0)
+             .clamp(0.0, 100.0);
++        let title = non_empty(text(&row, "title")).or_else(|| non_empty(text(&row, "name")));
++        let image = non_empty(text(&row, "coverImageUrl"))
++            .or_else(|| non_empty(text(&row, "libraryImageUrl")))
++            .or_else(|| non_empty(text(&row, "iconUrl")));
+         let speed = as_f64_num(field(&row, "downloadSpeed")).filter(|s| *s >= 0.0).map(|s| s as u64);
+-        out.push(LauncherDownload { id: hydra_game_id(shop, object), state, percent, downloaded, total, speed });
++        out.push(LauncherDownload { id: hydra_game_id(shop, object), title, image, state, percent, downloaded, total, speed });
+     }
+     out
+ }
+ 
++fn non_empty(value: &str) -> Option<String> {
++    let trimmed = value.trim();
++    (!trimmed.is_empty()).then(|| trimmed.to_owned())
++}
++
+ fn kryoto_active_downloads(value: &Value) -> Vec<LauncherDownload> {
+     let mut out = Vec::new();
+     for record in value.as_array().into_iter().flatten() {
+@@ -436,13 +453,20 @@ fn kryoto_active_downloads(value: &Value) -> Vec<LauncherDownload> {
+                 as_f64_num(field(record, "speed")).filter(|s| *s >= 0.0).map(|s| s as u64),
+             )
+         };
++        let meta = field(record, "meta");
++        let title = non_empty(text(meta, "title"))
++            .or_else(|| non_empty(text(record, "title")))
++            .or_else(|| non_empty(text(record, "name")));
++        let image = non_empty(text(meta, "cover"))
++            .or_else(|| non_empty(text(meta, "header")))
++            .or_else(|| non_empty(text(record, "cover")));
+         let percent = if total > 0 { ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+-        out.push(LauncherDownload { id: format!("kryoto:{slug}"), state, percent, downloaded, total, speed });
++        out.push(LauncherDownload { id: format!("kryoto:{slug}"), title, image, state, percent, downloaded, total, speed });
+     }
+     out
+ }
+ 
+-fn ascendara_active_download(source_id: &str, game_json: &Value) -> Option<LauncherDownload> {
++fn ascendara_active_download(source_id: &str, folder_name: &str, game_json: &Value) -> Option<LauncherDownload> {
+     let work = field(game_json, "downloadingData");
+     if !work.is_object() { return None; }
+     let state = if yes(field(work, "extracting")) || yes(field(work, "verifying")) || yes(field(work, "updating")) {
+@@ -460,7 +484,9 @@ fn ascendara_active_download(source_id: &str, game_json: &Value) -> Option<Launc
+         as_f64_num(field(work, "progressCompleted"))
+     }.unwrap_or(0.0).clamp(0.0, 100.0);
+     let speed = parse_speed_bytes(text(work, "progressDownloadSpeeds"));
+-    Some(LauncherDownload { id: format!("ascendara:{source_id}"), state, percent, downloaded: 0, total: 0, speed })
++    let title = non_empty(text(game_json, "game")).or_else(|| non_empty(folder_name));
++    let image = non_empty(text(game_json, "cover")).or_else(|| non_empty(text(game_json, "header")));
++    Some(LauncherDownload { id: format!("ascendara:{source_id}"), title, image, state, percent, downloaded: 0, total: 0, speed })
+ }
+ 
+ fn read_all_active_downloads() -> Vec<LauncherDownload> {
+@@ -483,7 +509,7 @@ fn read_all_active_downloads() -> Vec<LauncherDownload> {
+                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                 let Some(game) = json(&path.join(format!("{name}.ascendara.json"))).ok().flatten() else { continue };
+                 let id = format!("{:016x}", stable(&name.to_lowercase()));
+-                if let Some(dl) = ascendara_active_download(&id, &game) { out.push(dl); }
++                if let Some(dl) = ascendara_active_download(&id, name, &game) { out.push(dl); }
+             }
+         }
+     }
+@@ -511,6 +537,8 @@ pub(super) fn start_download_watch(app: tauri::AppHandle) {
+                         .is_some_and(|state| state.cache.lock().unwrap().library.iter().any(|g| g.id == *id && g.installed));
+                     let terminal = LauncherDownload {
+                         id: id.clone(),
++                        title: old.title.clone(),
++                        image: old.image.clone(),
+                         state: if installed { "done" } else { "canceled" },
+                         percent: if installed { 100.0 } else { old.percent },
+                         downloaded: old.downloaded,
+@@ -1962,11 +1990,11 @@ mod tests {
+         assert_eq!((k[0].id.as_str(), k[0].state, k[0].percent), ("kryoto:hytale", "downloading", 25.0));
+         assert_eq!((k[1].id.as_str(), k[1].state, k[1].percent, k[1].speed), ("kryoto:unpack", "installing", 75.0, Some(900)));
+ 
+-        let a = ascendara_active_download("abc123", &json!({
++        let a = ascendara_active_download("abc123", "Silksong", &json!({
+             "downloadingData": {"downloading": true, "progressCompleted": "42.50", "progressDownloadSpeeds": "10.5 MB/s"}
+         })).unwrap();
+         assert_eq!((a.id.as_str(), a.state, a.percent, a.speed), ("ascendara:abc123", "downloading", 42.5, Some(10_500_000)));
+-        assert!(ascendara_active_download("abc123", &json!({})).is_none());
++        assert!(ascendara_active_download("abc123", "Silksong", &json!({})).is_none());
+         assert_eq!(parse_speed_bytes("512 KB/s"), Some(512_000));
+     }
+ }
+diff --git a/src/activityRows.ts b/src/activityRows.ts
+index 4d8d324..d092047 100644
+--- a/src/activityRows.ts
++++ b/src/activityRows.ts
+@@ -54,8 +54,8 @@ export function useActivityRows(): ActivityRow[] {
+     }
+     rows.push({
+       id: `install:${install.id}`, kind: "install", gameId: game?.id, state,
+-      icon: "install-start", image: game?.art.squareCover?.[0] ?? game?.art.cover[0],
+-      title: game?.name ?? t("Install"), secondary: hold === "paused" ? t("Paused while a game is running")
++      icon: "install-start", image: game?.art.squareCover?.[0] ?? game?.art.cover[0] ?? install.image,
++      title: game?.name ?? install.title ?? t("Install"), secondary: hold === "paused" ? t("Paused while a game is running")
+         : hold === "idle" ? t("No progress while a game is running")
+         : waitingForUpdate && !install.queuePosition ? t("Update queued") : (game && launcherInstallStatus(game, install)) ?? installLabel(install),
+       // No speed while the store checks files or waits to try again: nothing is coming down.
+diff --git a/src/components/GameQuickMenu.tsx b/src/components/GameQuickMenu.tsx
+index dbb566e..6371722 100644
+--- a/src/components/GameQuickMenu.tsx
++++ b/src/components/GameQuickMenu.tsx
+@@ -817,7 +817,7 @@ function GameMenuPages({ game, onClose }: { game: Game; onClose: () => void }) {
+       ...(isEmulatedGame && known.settings && !opened.settings ? [emulation] : []),
+       ...(isEmulatedGame && known.enhancements && !opened.enhancements ? [enhancements] : []),
+     ] : []),
+-    ...(appMenu && libraryGame ? [{ id: "remove-app", label: t("Remove"),
++    ...(appMenu && libraryGame && !current.tags?.includes("launcher") ? [{ id: "remove-app", label: t("Remove"),
+       icon: <path d="M4 6h16M9 6V3h6v3M6 6l1 14h10l1-14M10 10v6m4-6v6" />, run: () => setRemovalOpen(true) }] : []),
+   ];
+   const properties: Item[] = [
+diff --git a/src/types.ts b/src/types.ts
+index 28daa8f..ee33f7e 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -200,6 +200,9 @@ export interface InstallProgress {
+   /** Bytes per second, worked out here from one report to the next. */
+   speed?: number;
+   at?: number;
++  /** Optional fallback title & cover for external launcher downloads not yet in the library. */
++  title?: string;
++  image?: string;
+   error?: string | null;
+   /** Stable code of `error` (src-tauri/src/failure.rs), e.g. "steam.license_revoked". Decide on this, never on the words. */
+   errorCode?: string;
+diff --git a/src/views/Apps.tsx b/src/views/Apps.tsx
+index 80b45d1..f3d2739 100644
+--- a/src/views/Apps.tsx
++++ b/src/views/Apps.tsx
+@@ -169,8 +169,9 @@ export function Apps({ active }: { active: boolean }) {
+     if (x.kind === "add") return setAdding(true);
+     launch(x.app);
+   };
+-  const options = (game: Game, n: number) => {
+-    setIndex(n);
++  const options = (game: Game, n: number, launcher = false) => {
++    if (launcher) setLauncherIndex(n);
++    else setIndex(n);
+     useStore.setState({ gameMenu: game });
+   };
+   const close = (a: Game) => {
+@@ -184,7 +185,7 @@ export function Apps({ active }: { active: boolean }) {
+     (a) => {
+       if (a === "y" || a === "search") return setSearching(true);
+       if (a === "b" && query !== null) return searchApps(null);
+-      if (a === "menu" && app && !onLauncher) return options(app, i);
++      if (a === "menu" && app) return options(app, onLauncher ? li : i, onLauncher);
+       switch (a) {
+         case "down":
+           return activeRow === "apps" && launchers.length > 0 ? setRow("launchers") : "edge";
+@@ -222,7 +223,7 @@ export function Apps({ active }: { active: boolean }) {
+         : [["a", "Open"], ["x", "Remove"], ["y", "Search"]];
+   const searchHints: Hint[] = query !== null ? [...hints.map(([button, label]) => button === "y" ? [button, "Search apps"] as Hint : [button, label] as Hint), ["b", "Show all apps"]]
+     : hints.map(([button, label]) => button === "y" ? [button, "Search apps"] as Hint : [button, label] as Hint);
+-  useHints(app && !onLauncher ? [...searchHints, ["menu", "App options"]] : searchHints, Layer.view, active && !adding && !searching);
++  useHints(app ? [...searchHints, ["menu", "App options"]] : searchHints, Layer.view, active && !adding && !searching);
+ 
+   // The focused tile sits first; the edge of the previous one peeks in from the left, dimmed.
+   const step = (TILE_W + GAP) * rem;
+@@ -269,6 +270,7 @@ export function Apps({ active }: { active: boolean }) {
+         armed={armed === item.id}
+         closing={closingIds.includes(item.id)}
+         onClick={() => { setLauncherIndex(n); launch(item); }}
++        onOptions={() => options(item, n, true)}
+       />
+     </motion.div>;
+   });

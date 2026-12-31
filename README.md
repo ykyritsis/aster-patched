@@ -67,6 +67,7 @@ All patches apply cleanly in order to upstream Aster `1.4.0` (`f452b5703689ad9f4
 | [`10-apps-launchers.patch`](patches/10-apps-launchers.patch) | Always-on read-only `Launchers` row under Apps |
 | [`11-steam-big-picture-guard.patch`](patches/11-steam-big-picture-guard.patch) | Exits background/minimized Steam Big Picture Mode during gameplay |
 | [`12-vertical-cover-no-square.patch`](patches/12-vertical-cover-no-square.patch) | Keeps square artworks out of Vertical cover across all artwork providers |
+| [`13-launcher-polish.patch`](patches/13-launcher-polish.patch) | Allows Properties/Artwork editing on Launchers row (without removal) and shows real game name & cover art on external launcher downloads |
 
 ---
 

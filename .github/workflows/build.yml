@@ -42,11 +42,13 @@ jobs:
         working-directory: upstream
       - run: git apply ../collection/patches/12-vertical-cover-no-square.patch
         working-directory: upstream
+      - run: git apply ../collection/patches/13-launcher-polish.patch
+        working-directory: upstream
       - uses: actions/cache@v4
         id: binary
         with:
           path: upstream/src-tauri/target/release/aster.exe
-          key: windows-x64-f452b570-v1-${{ hashFiles('collection/patches/00-selection.patch', 'collection/patches/06-ally-game-bar.patch', 'collection/patches/07-launcher-handoff.patch', 'collection/patches/08-ally-companion.patch', 'collection/patches/09-ally-xbox-hold.patch', 'collection/patches/10-apps-launchers.patch', 'collection/patches/11-steam-big-picture-guard.patch', 'collection/patches/12-vertical-cover-no-square.patch') }}
+          key: windows-x64-f452b570-v1-${{ hashFiles('collection/patches/00-selection.patch', 'collection/patches/06-ally-game-bar.patch', 'collection/patches/07-launcher-handoff.patch', 'collection/patches/08-ally-companion.patch', 'collection/patches/09-ally-xbox-hold.patch', 'collection/patches/10-apps-launchers.patch', 'collection/patches/11-steam-big-picture-guard.patch', 'collection/patches/12-vertical-cover-no-square.patch', 'collection/patches/13-launcher-polish.patch') }}
       - if: steps.binary.outputs.cache-hit != 'true'
         run: npm ci
         working-directory: upstream
