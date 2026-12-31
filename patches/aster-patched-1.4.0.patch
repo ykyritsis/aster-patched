@@ -1,3 +1,141 @@
+diff --git a/src-tauri/src/apps.rs b/src-tauri/src/apps.rs
+index 52ebbd0..f5fc851 100644
+--- a/src-tauri/src/apps.rs
++++ b/src-tauri/src/apps.rs
+@@ -42,6 +42,104 @@ fn fnv(s: &str) -> u64 {
+     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+ }
+ 
++#[cfg(windows)]
++fn launcher_exe_from_scheme(scheme: &str, allowed_names: &[&str]) -> Option<PathBuf> {
++    let key = format!(r"Software\Classes\{scheme}\shell\open\command");
++    let command = crate::library::reg::hkcu_str(&key, "").or_else(|| crate::library::reg::hklm_str(&key, ""))?;
++    let trimmed = command.trim();
++    let raw = if let Some(rest) = trimmed.strip_prefix('"') {
++        rest.split_once('"')?.0
++    } else {
++        trimmed.split_whitespace().next()?
++    };
++    let path = PathBuf::from(raw);
++    let ok = path.file_name().is_some_and(|name| allowed_names.iter().any(|allowed| name.eq_ignore_ascii_case(allowed)));
++    (ok && path.is_absolute() && path.is_file()).then_some(path)
++}
++
++#[cfg(windows)]
++fn launcher_from_paths(paths: &[String]) -> Option<PathBuf> {
++    paths.iter().map(PathBuf::from).find(|path| path.is_absolute() && path.is_file())
++}
++
++#[cfg(windows)]
++fn detect_launcher_exe(slug: &str, scheme: &str, names: &[&str], fallbacks: &[String]) -> Option<PathBuf> {
++    match slug {
++        "hydra" | "kryoto" | "ascendara" => crate::library::launchers::client(slug),
++        _ => launcher_exe_from_scheme(scheme, names).or_else(|| launcher_from_paths(fallbacks)),
++    }
++}
++
++/// Read-only list of installed game launchers, shown under Apps as a locked Launchers row.
++/// Never persisted to `user.apps`, so entries always mirror what is installed on this PC.
++#[cfg(windows)]
++pub fn installed_launchers(icons: &Path) -> Vec<Game> {
++    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
++    let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
++    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
++    let specs: [(&str, &str, &str, &[&str], Vec<String>); 11] = [
++        ("steam", "Steam", "steam", &["steam.exe"], vec![format!(r"{pf86}\Steam\steam.exe"), format!(r"{pf}\Steam\steam.exe")]),
++        ("epic", "Epic Games", "com.epicgames.launcher", &["epicgameslauncher.exe"], vec![
++            format!(r"{pf86}\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe"),
++            format!(r"{pf}\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe"),
++        ]),
++        ("gog", "GOG Galaxy", "goggalaxy", &["galaxyclient.exe"], vec![
++            format!(r"{pf86}\GOG Galaxy\GalaxyClient.exe"),
++            format!(r"{pf}\GOG Galaxy\GalaxyClient.exe"),
++        ]),
++        ("ea", "EA", "origin2", &["eadesktop.exe", "ealauncher.exe"], vec![
++            format!(r"{pf}\Electronic Arts\EA Desktop\EA Desktop\EADesktop.exe"),
++            format!(r"{pf}\Electronic Arts\EA Desktop\EA Desktop\EALauncher.exe"),
++        ]),
++        ("ubisoft", "Ubisoft Connect", "uplay", &["ubisoftconnect.exe", "upc.exe"], vec![
++            format!(r"{pf86}\Ubisoft\Ubisoft Game Launcher\UbisoftConnect.exe"),
++            format!(r"{pf86}\Ubisoft\Ubisoft Game Launcher\upc.exe"),
++        ]),
++        ("battlenet", "Battle.net", "battlenet", &["battle.net.exe"], vec![
++            format!(r"{pf86}\Battle.net\Battle.net.exe"),
++            format!(r"{pf}\Battle.net\Battle.net.exe"),
++        ]),
++        ("itch", "itch", "itch", &["itch.exe"], if local.is_empty() { vec![] } else { vec![format!(r"{local}\itch\itch.exe")] }),
++        ("hydra", "Hydra", "hydralauncher", &["hydra neo.exe", "hydra.exe"], vec![]),
++        ("kryoto", "Kryoto", "kryoto", &["kryoto-desktop.exe"], vec![]),
++        ("ascendara", "Ascendara", "ascendara", &["ascendara.exe"], vec![]),
++        ("recomp", "RecompLauncher", "recomp", &["recomplauncher.exe"], vec![]),
++    ];
++    let _ = std::fs::create_dir_all(icons);
++    let mut out = Vec::new();
++    for (slug, name, scheme, names, fallbacks) in specs {
++        let Some(exe) = detect_launcher_exe(slug, scheme, names, &fallbacks) else { continue };
++        let mut game = Game::new(
++            "launcher",
++            format!("launcher-{slug}"),
++            name,
++            Launch::Exe {
++                path: exe.to_string_lossy().into_owned(),
++                args: Vec::new(),
++                cwd: exe.parent().map(|dir| dir.to_string_lossy().into_owned()),
++            },
++        );
++        game.id = format!("app:launcher-{slug}");
++        game.kind = Some("app".into());
++        game.tags = vec!["launcher".into()];
++        game.installed = true;
++        game.install_dir = exe.parent().map(|dir| dir.to_string_lossy().into_owned());
++        game.exe_names = crate::model::exe_name(&exe.to_string_lossy()).into_iter().collect();
++        let icon_file = icons.join(format!("launcher-{slug}.png"));
++        if !icon_file.is_file() {
++            let _ = crate::icons::extract(&exe.to_string_lossy(), 0, &icon_file);
++        }
++        if icon_file.is_file() {
++            game.art.icon.push(icon_file.to_string_lossy().into_owned());
++        }
++        out.push(game);
++    }
++    out
++}
++
++#[cfg(not(windows))]
++pub fn installed_launchers(_icons: &Path) -> Vec<Game> { Vec::new() }
++
+ pub const YOUTUBE: &str = "https://www.youtube.com";
+ /// Sites offered as apps. Each opens in an Edge window without the address bar.
+ pub const SITES: &[(&str, &str)] = &[
+diff --git a/src-tauri/src/art.rs b/src-tauri/src/art.rs
+index 245ebcc..a7aa440 100644
+--- a/src-tauri/src/art.rs
++++ b/src-tauri/src/art.rs
+@@ -801,6 +801,7 @@ async fn choices_with_matching(key: &str, kind: &str, store_path: Option<String>
+     };
+     let valid_shape = |item: &Value| match kind {
+         "cover" if exact => verified_portrait_dimensions(item),
++        "cover" => !is_square_aspect(item),
+         "square_cover" if filters.emulation_square => square_dimensions(item, 8..=8192),
+         "square_cover" => verified_square_dimensions(item),
+         _ => true,
+@@ -897,6 +898,16 @@ async fn choices_with_matching(key: &str, kind: &str, store_path: Option<String>
+     Ok(ChoicePage { options, next, fingerprint })
+ }
+ 
++fn is_square_aspect(item: &Value) -> bool {
++    match (item.get("width").and_then(Value::as_u64), item.get("height").and_then(Value::as_u64)) {
++        (Some(width), Some(height)) if width > 0 && height > 0 => {
++            let aspect = width as f64 / height as f64;
++            (0.91..=1.1).contains(&aspect)
++        }
++        _ => false,
++    }
++}
++
+ fn verified_portrait_dimensions(item: &Value) -> bool {
+     match (item.get("width").and_then(Value::as_u64), item.get("height").and_then(Value::as_u64)) {
+         (Some(width), Some(height)) => width >= 64 && height > width && height <= 4096 && height <= 2 * width,
 diff --git a/src-tauri/src/external_installs.rs b/src-tauri/src/external_installs.rs
 index 58cd97c..5c79b31 100644
 --- a/src-tauri/src/external_installs.rs
@@ -12,6 +150,367 @@ index 58cd97c..5c79b31 100644
      }
      tauri::async_runtime::spawn_blocking(move || open(&app, &game, false)).await.map_err(|error| error.to_string())?
  }
+diff --git a/src-tauri/src/guide.rs b/src-tauri/src/guide.rs
+index 300cc6c..5785f14 100644
+--- a/src-tauri/src/guide.rs
++++ b/src-tauri/src/guide.rs
+@@ -22,6 +22,23 @@ static PAD_CONNECTED: AtomicBool = AtomicBool::new(false);
+ static INPUT_AVAILABLE: AtomicBool = AtomicBool::new(false);
+ #[cfg(windows)]
+ static HOME_SHORTCUT: AtomicU8 = AtomicU8::new(0);
++#[cfg(windows)]
++static GUIDE_HOLD_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++#[cfg(windows)]
++fn now_epoch_ms() -> u64 {
++    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
++}
++
++#[cfg(windows)]
++fn mark_guide_hold(duration_ms: u64) {
++    GUIDE_HOLD_UNTIL_MS.store(now_epoch_ms().saturating_add(duration_ms), AtomicOrdering::Release);
++}
++
++#[cfg(windows)]
++fn task_view_guard_active() -> bool {
++    now_epoch_ms() < GUIDE_HOLD_UNTIL_MS.load(AtomicOrdering::Acquire)
++}
+ 
+ #[tauri::command]
+ pub(crate) fn guide_set_input_available(webview: tauri::Webview, available: bool, home_shortcut: Option<u8>) {
+@@ -2370,8 +2387,10 @@ mod native {
+                 }
+                 last_surface = Some((foreground as isize, foreground_renderer));
+                 let held_ms = guide_gesture.held(now).map_or(0, |held| held.as_millis());
++                if input_available && guide_down { super::mark_guide_hold(1800); }
+                 if let Some(long) = guide_gesture.sample(now, guide_down, guide_previously_down, trigger != 0 || chord_used,
+                     || !input_available || external_keyboard::dismiss(&app)).filter(|_| input_available) {
++                    if long { super::mark_guide_hold(1800); }
+                     crate::panel_hold::voice_yields();
+                     let handle = app.clone();
+                     let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis());
+@@ -3279,6 +3298,10 @@ mod native {
+ 
+     #[test]
+     fn shift_tab_is_taken_whole_and_asks_once() {
++        assert!(is_task_view_class_and_title("MultitaskingViewFrame", ""));
++        assert!(is_task_view_class_and_title("XamlExplorerHostIslandWindow", "Task View"));
++        assert!(!is_task_view_class_and_title("XamlExplorerHostIslandWindow", "Start"));
++        assert!(!is_task_view_class_and_title("Shell_TrayWnd", ""));
+         let mut held = None;
+         // Tab alone, and Alt+Shift+Tab, stay with the game and with Windows.
+         assert_eq!(panel_key_edge(&mut held, true, false, false), (false, false));
+@@ -3300,8 +3323,11 @@ mod native {
+         use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, KBDLLHOOKSTRUCT, PostThreadMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
+         thread_local!(static HELD: std::cell::Cell<(Option<bool>, u32)> = const { std::cell::Cell::new((None, 0)) });
+         if code == 0 && (*(lparam as *const KBDLLHOOKSTRUCT)).vkCode == 0x09 {
+-            let time = (*(lparam as *const KBDLLHOOKSTRUCT)).time;
+             let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
++            if down && (key_down(0x5b) || key_down(0x5c)) && super::task_view_guard_active() {
++                return 1;
++            }
++            let time = (*(lparam as *const KBDLLHOOKSTRUCT)).time;
+             let (mut held, last) = HELD.get();
+             // Windows repeats a held key within a second: after longer, its release was missed.
+             if down && time.wrapping_sub(last) > 1200 { held = None; }
+@@ -4272,9 +4298,81 @@ mod native {
+ 
+     // Steam also receives the physical button. A passive Steam window may activate
+     // between button down and button up, or just after the panel becomes visible.
++    fn is_task_view_class_and_title(class_name: &str, title: &str) -> bool {
++        class_name.eq_ignore_ascii_case("MultitaskingViewFrame")
++            || (class_name.eq_ignore_ascii_case("XamlExplorerHostIslandWindow")
++                && (title.trim().is_empty() || title.to_ascii_lowercase().contains("task view")))
++    }
++
++    fn is_task_view_window(hwnd: HWND) -> bool {
++        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW};
++        if hwnd.is_null() { return false; }
++        let mut class_buf = [0u16; 128];
++        let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
++        if class_len <= 0 { return false; }
++        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
++        let mut title_buf = [0u16; 128];
++        let title_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
++        let title = if title_len > 0 { String::from_utf16_lossy(&title_buf[..title_len as usize]) } else { String::new() };
++        is_task_view_class_and_title(&class_name, &title)
++    }
++
++    fn dismiss_task_view_key() {
++        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
++            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_ESCAPE,
++        };
++        let make = |flags| INPUT {
++            r#type: INPUT_KEYBOARD,
++            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_ESCAPE, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
++        };
++        let inputs = [make(0), make(KEYEVENTF_KEYUP)];
++        unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
++    }
++
++    /// Windows 11 25H2+ / ROG Xbox Ally intercepts a held Xbox button (~650-1000 ms) to open
++    /// Task View. Watch briefly after a Guide hold fires; if Task View took the foreground
++    /// (bypassing our keyboard hook), dismiss it with Escape and refocus Aster's Task View
++    /// without toggling it closed back to Aster Home.
++    fn guard_task_view_after_hold(app: AppHandle) {
++        if !matches!(crate::handheld::board(), Some(crate::handheld::Board::Asus(..))) { return; }
++        super::mark_guide_hold(2200);
++        let _ = std::thread::Builder::new().name("task-view-guard".into()).spawn(move || {
++            let deadline = Instant::now() + Duration::from_millis(2200);
++            while Instant::now() < deadline {
++                let front = unsafe { GetForegroundWindow() };
++                if is_task_view_window(front) {
++                    if unsafe { GetForegroundWindow() == front } {
++                        dismiss_task_view_key();
++                    }
++                    std::thread::sleep(Duration::from_millis(90));
++                    let handle = app.clone();
++                    let _ = app.run_on_main_thread(move || {
++                        let already_dashboard = PRESENTATION.lock().unwrap().is_some_and(|p| p.dashboard);
++                        if already_dashboard {
++                            if let Some(window) = handle.get_window("main") {
++                                crate::launcher::to_front(&handle);
++                                if let Ok(hwnd) = window.hwnd() {
++                                    unsafe { SetForegroundWindow(hwnd.0); }
++                                }
++                            }
++                            crate::log::info("Home held: dismissed Windows Task View and refocused Aster dashboard");
++                        } else {
++                            show(&handle, true, false);
++                            crate::log::info("Home held: dismissed Windows Task View and opened Aster dashboard");
++                        }
++                    });
++                    return;
++                }
++                std::thread::sleep(Duration::from_millis(40));
++            }
++        });
++    }
++
+     fn show_pad_home(app: &AppHandle, dashboard: bool, origin: Option<HomeOrigin>) {
+         let Some(origin) = origin.filter(|_| !presented() && super::input_available()) else {
+-            return show(app, dashboard, false);
++            show(app, dashboard, false);
++            if dashboard { guard_task_view_after_hold(app.clone()); }
++            return;
+         };
+         let front = unsafe { GetForegroundWindow() };
+         let conflict = steam_took_home(app, origin, front);
+@@ -4284,8 +4382,12 @@ mod native {
+             let restored = unsafe { SetForegroundWindow(original) != 0 || GetForegroundWindow() == original }
+                 || (is_main_window(app, original) && focus_from_guide_gesture(original, front));
+             crate::log::info(&format!("Home Steam activation before panel: restored={restored}"));
++            if restored && crate::launcher::launch_windows::is_big_picture_title(&crate::launcher::window_title(front)) {
++                crate::launcher::launch_windows::close_big_picture_after_home(front as isize);
++            }
+         }
+         show(app, dashboard, false);
++        if dashboard { guard_task_view_after_hold(app.clone()); }
+         super::steam_home::check(app, origin.game, conflict);
+ 
+         // Windows may refuse to activate the game before Aster owns the
+@@ -4398,7 +4500,12 @@ mod native {
+                 return;
+             }
+         }
+-        let foreground = unsafe { GetForegroundWindow() };
++        let mut foreground = unsafe { GetForegroundWindow() };
++        if dashboard && matches!(crate::handheld::board(), Some(crate::handheld::Board::Asus(..))) && is_task_view_window(foreground) {
++            dismiss_task_view_key();
++            std::thread::sleep(Duration::from_millis(80));
++            foreground = unsafe { GetForegroundWindow() };
++        }
+         if !dashboard && crate::notice_overlay::request_options(app, foreground) { return; }
+         if !dashboard && crate::launcher::xbox_game_bar(app, foreground) {
+             if crate::app_controller::open_game_bar(foreground) { return; }
+diff --git a/src-tauri/src/handheld.rs b/src-tauri/src/handheld.rs
+index 5bcc9e6..204762e 100644
+--- a/src-tauri/src/handheld.rs
++++ b/src-tauri/src/handheld.rs
+@@ -121,16 +121,55 @@ pub(crate) fn maker_app(name: &str) -> bool { board().is_some() && named_as_make
+ pub(crate) struct Power { min: u32, max: u32, watts: Option<u32> }
+ 
+ #[derive(Serialize)]
+-pub(crate) struct Status { power: Option<Power>, charge: Option<bool> }
++pub(crate) struct Status { power: Option<Power>, charge: Option<bool>, ally: Option<Ally> }
++
++#[derive(Serialize)]
++struct Ally {
++    mode: Option<u32>, limits: Option<[u32; 3]>, battery: Option<u8>,
++    plugged: Option<bool>, remaining: Option<u32>,
++}
++
++#[cfg(windows)]
++fn read_ally_telemetry(now: &Reading) -> Ally {
++    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
++    let mut state: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
++    let available = unsafe { GetSystemPowerStatus(&mut state) } != 0;
++    let plugged = (available && state.ACLineStatus <= 1).then_some(state.ACLineStatus == 1);
++    Ally {
++        mode: now.mode,
++        limits: now.limit.map(|l| l.rails),
++        battery: (available && state.BatteryLifePercent <= 100).then_some(state.BatteryLifePercent),
++        plugged,
++        remaining: (plugged == Some(false) && state.BatteryLifeTime < u32::MAX).then_some(state.BatteryLifeTime),
++    }
++}
+ 
+ const REFUSED: &str = "The device did not accept the power limit";
++const MODE_REFUSED: &str = "The device did not accept that operating mode";
+ const CHARGE_REFUSED: &str = "Windows could not apply that power setting";
+ 
++#[tauri::command]
++pub(crate) async fn ally_game_bar_available() -> bool {
++    matches!(board(), Some(Board::Asus(..)))
++}
++
++#[tauri::command]
++pub(crate) async fn open_ally_game_bar() -> Result<(), String> {
++    #[cfg(windows)]
++    if ally_game_bar_available().await {
++        let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
++        if !foreground.is_null() && crate::app_controller::open_game_bar(foreground) {
++            return Ok(());
++        }
++    }
++    Err("Could not send Win + G to open Xbox Game Bar".into())
++}
++
+ /// Nothing at all on a PC that has no limit to set: the panel never asks again there.
+ #[tauri::command]
+ pub(crate) async fn handheld_status() -> Option<Status> {
+     if !power::here() { return None; }
+-    Some(tauri::async_runtime::spawn_blocking(power::status).await.ok().flatten().unwrap_or(Status { power: None, charge: None }))
++    Some(tauri::async_runtime::spawn_blocking(power::status).await.ok().flatten().unwrap_or(Status { power: None, charge: None, ally: None }))
+ }
+ 
+ /// No watts: the maker's own limits again.
+@@ -139,6 +178,11 @@ pub(crate) async fn handheld_set_limit(watts: Option<u32>) -> Result<Status, Str
+     tauri::async_runtime::spawn_blocking(move || power::set_limit(watts)).await.ok().flatten().ok_or_else(|| REFUSED.into())
+ }
+ 
++#[tauri::command]
++pub(crate) async fn handheld_set_mode(mode: u32) -> Result<Status, String> {
++    tauri::async_runtime::spawn_blocking(move || power::set_mode(mode)).await.ok().flatten().ok_or_else(|| MODE_REFUSED.into())
++}
++
+ #[tauri::command]
+ pub(crate) async fn handheld_set_charge(on: bool) -> Result<Status, String> {
+     tauri::async_runtime::spawn_blocking(move || power::set_charge(on)).await.ok().flatten().ok_or_else(|| CHARGE_REFUSED.into())
+@@ -152,6 +196,7 @@ mod power {
+     pub(super) fn here() -> bool { false }
+     pub(super) fn status() -> Option<Status> { None }
+     pub(super) fn set_limit(_: Option<u32>) -> Option<Status> { None }
++    pub(super) fn set_mode(_: u32) -> Option<Status> { None }
+     pub(super) fn set_charge(_: bool) -> Option<Status> { None }
+     pub(crate) fn start(_: &tauri::AppHandle) {}
+     pub(crate) fn leave(_: &std::path::Path) {}
+@@ -192,6 +237,8 @@ mod power {
+         /// The player's choice; empty is «Automatic».
+         chosen: Option<u32>,
+         applied: Option<Applied>,
++        #[serde(default)]
++        charge: Option<bool>,
+     }
+ 
+     struct Work { app: AppHandle, file: PathBuf, board: Board, note: Note }
+@@ -299,7 +346,7 @@ mod power {
+     impl Work {
+         /// On the disk before the device is told, also if the power goes a moment later.
+         fn save(&self) -> bool {
+-            let saved = if self.note.chosen.is_none() && self.note.applied.is_none() {
++            let saved = if self.note.chosen.is_none() && self.note.applied.is_none() && self.note.charge.is_none() {
+                 match std::fs::remove_file(&self.file) {
+                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                     _ => Ok(()),
+@@ -369,10 +416,12 @@ mod power {
+         }
+ 
+         fn status(&self, now: &Reading) -> Status {
++            let is_asus = matches!(self.board, Board::Asus(..));
+             Status {
+                 power: now.limit.map(|limit| Power { min: limit.min, max: limit.max,
+                     watts: self.note.applied.and(self.note.chosen).map(|watts| watts.clamp(limit.min, limit.max)) }),
+-                charge: now.charge,
++                charge: now.charge.or(self.note.charge).or_else(|| is_asus.then_some(false)),
++                ally: is_asus.then(|| super::read_ally_telemetry(now)),
+             }
+         }
+     }
+@@ -405,7 +454,7 @@ mod power {
+         static NOTED: AtomicBool = AtomicBool::new(false);
+         if !NOTED.swap(true, Ordering::AcqRel) { crate::log::info(&format!("handheld: the device answers {now:?}")); }
+         // A device that did not answer has no rows this time; the next opening asks again.
+-        let Some(now) = now else { return Some(Status { power: None, charge: None }) };
++        let Some(now) = now else { return Some(Status { power: None, charge: None, ally: None }) };
+         work.step_aside(&now);
+         Some(work.status(&now))
+     }
+@@ -437,11 +486,32 @@ mod power {
+         status
+     }
+ 
++    pub(super) fn set_mode(mode: u32) -> Option<Status> {
++        let mut guard = lock();
++        let work = guard.as_mut()?;
++        if !matches!(work.board, Board::Asus(..)) || mode > 2 { return None; }
++        CHANGE.fetch_add(1, Ordering::AcqRel);
++        let now = device(work.board, Order::Mode(mode), PATIENCE)?;
++        work.note.applied = None;
++        work.note.chosen = None;
++        work.save();
++        crate::log::info(&format!("handheld: operating mode set to {mode}"));
++        let status = work.status(&now);
++        let app = work.app.clone();
++        drop(guard);
++        announce(&app);
++        Some(status)
++    }
++
+     pub(super) fn set_charge(on: bool) -> Option<Status> {
+         let mut guard = lock();
+         let work = guard.as_mut()?;
+         let now = device(work.board, Order::Charge(on), PATIENCE);
+         crate::log::info(&format!("handheld: battery protection on={on}, accepted={}", now.is_some()));
++        if now.is_some() && matches!(work.board, Board::Asus(..)) {
++            work.note.charge = Some(on);
++            work.save();
++        }
+         let status = now.map(|now| work.status(&now));
+         announce(&work.app);
+         status
+diff --git a/src-tauri/src/handheld_asus.rs b/src-tauri/src/handheld_asus.rs
+index 6430a71..bbab009 100644
+--- a/src-tauri/src/handheld_asus.rs
++++ b/src-tauri/src/handheld_asus.rs
+@@ -18,6 +18,8 @@ const WRITE: u32 = 0x5356_4544;
+ /// Sustained limit, slow boost, fast boost, in the order they are written.
+ const RAILS: [u32; 3] = [0x0012_00A3, 0x0012_00A0, 0x0012_00C1];
+ const PROFILE: u32 = 0x0012_0075;
++/// ASUS ATKACPI battery charge limit (80% Battery Care / 100% full charge).
++const BATTERY_LIMIT: u32 = 0x0012_0057;
+ 
+ fn open() -> Option<OwnedHandle> {
+     let path: Vec<u16> = r"\\.\ATKACPI".encode_utf16().chain([0]).collect();
+@@ -91,13 +93,15 @@ pub(crate) fn perform(limits: Limits, boost: [u32; 2], order: Order) -> Option<R
+             }
+             set(&device, PROFILE, mode)?
+         }
+-        // Aster never drives the charge of an Ally: nothing says what the device has now.
+-        Order::Charge(_) => return None,
++        Order::Charge(on) => set(&device, BATTERY_LIMIT, if on { 80 } else { 100 })?,
+     }
+     Some(Reading {
+         mode: get(&device, PROFILE).filter(|mode| *mode <= 4),
+         limit: watts(&device).map(|rails| Limit { min: limits.min, max, rails }),
+-        charge: None,
++        charge: match order {
++            Order::Charge(on) => Some(on),
++            _ => None,
++        },
+     })
+ }
+ 
 diff --git a/src-tauri/src/launcher.rs b/src-tauri/src/launcher.rs
 index 2bf4523..9cc39ef 100644
 --- a/src-tauri/src/launcher.rs
@@ -207,11 +706,209 @@ index 2bf4523..9cc39ef 100644
 +        assert!(launcher_target("hydra", "steam:1\n--quit", LauncherAsk::Install).is_none());
 +    }
 +}
+diff --git a/src-tauri/src/launcher_windows.rs b/src-tauri/src/launcher_windows.rs
+index 7d482d8..8c8d272 100644
+--- a/src-tauri/src/launcher_windows.rs
++++ b/src-tauri/src/launcher_windows.rs
+@@ -176,11 +176,16 @@ fn cleanup_actions(restore: Option<Action>, status: bool, ea_exit: bool) -> Opti
+ 
+ /// Andrea, 21 Dec: Steam can simply go to the tray, it does not have to stay on the taskbar. Its own close button
+ /// does exactly that for the library and shuts Friends and offers, with Steam still running. The launch status
+-/// and Big Picture are only minimized: closing them would mean something else to Steam.
++/// and Big Picture are only minimized here: Big Picture is exited separately via `steam://close/bigpicture`
++/// so it stops reading controller input in the background without closing Steam itself.
+ fn steam_put_away(title: &str) -> Action {
+     if title.trim() == "Steam" || crate::launch_curtain::steam_startup_title(title) { Action::Close } else { Action::Minimize }
+ }
+ 
++pub(crate) fn is_big_picture_title(title: &str) -> bool {
++    title.trim().eq_ignore_ascii_case("Steam Big Picture Mode")
++}
++
+ #[test]
+ fn steam_goes_to_the_tray_but_its_launch_status_is_never_closed() {
+     assert_eq!(steam_put_away("Steam"), Action::Close);
+@@ -456,6 +461,7 @@ impl Snapshot {
+     fn finish(self, id: &str, renderer: HWND, renderer_pids: [u32; 2], running: &[Running], game_in_front: impl Fn() -> bool) {
+         let Some((source, _)) = id.split_once(':') else { return; };
+         if matches!(self.client, Client::Steam) { quiet_steam_from(id); }
++        keep_big_picture_away(running);
+         // Which of the client's windows were in the tray before the launch: after the game they go back there.
+         let tray: HashSet<Identity> = self.before.iter().filter(|(_, restore)| **restore == Some(Action::Hide))
+             .map(|(identity, _)| *identity).collect();
+@@ -799,11 +805,110 @@ fn keep_steam_away(running: &[Running]) {
+         if !steam_window_put_away(shown, window.owner, shown && passive_steam_window(handle), window.handle == front, tries) {
+             continue;
+         }
++        if is_big_picture_title(&window.title) { continue; }
+         quiet.tries.insert(window.identity(), tries + 1);
+         request(&window, steam_put_away(&window.title), "steam", "during-game");
+     }
+ }
+ 
++const BIG_PICTURE_TRIES: u32 = 3;
++const BIG_PICTURE_COOLDOWN: Duration = Duration::from_secs(4);
++
++#[derive(Default)]
++struct BigPictureGuard {
++    last_attempt: Option<Instant>,
++    tries: HashMap<Identity, u32>,
++}
++
++static BIG_PICTURE_GUARD: LazyLock<Mutex<BigPictureGuard>> = LazyLock::new(Default::default);
++
++fn should_close_big_picture(
++    now: Instant,
++    last_attempt: Option<Instant>,
++    is_big_picture: bool,
++    in_front: bool,
++    owner: isize,
++    tries: u32,
++) -> bool {
++    is_big_picture
++        && !in_front
++        && owner == 0
++        && tries < BIG_PICTURE_TRIES
++        && last_attempt.is_none_or(|at| now.saturating_duration_since(at) >= BIG_PICTURE_COOLDOWN)
++}
++
++fn request_exit_big_picture(window: &Window, stage: &str) -> bool {
++    use std::os::windows::process::CommandExt;
++    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
++    if !crate::app_controller::input_desktop_matches() || !window.can_move() { return false; }
++    if Window::read(window.handle as HWND, true).as_ref() != Some(window)
++        || !is_big_picture_title(&window.title) {
++        return false;
++    }
++    let Some(client) = crate::library::steam::steam_client() else { return false; };
++    let mut command = std::process::Command::new(&client);
++    if let Some(parent) = client.parent() { command.current_dir(parent); }
++    command.arg("-silent").arg("steam://close/bigpicture").creation_flags(CREATE_NO_WINDOW);
++    let sent = command.spawn().is_ok();
++    crate::log::info(&format!("steam big picture: stage={stage} exit requested via steam://close/bigpicture={sent}"));
++    sent
++}
++
++/// Closes Steam Big Picture Mode whenever it is open in the background or minimized while
++/// any game started from Aster is running, so it cannot steal XInput/controller input.
++fn keep_big_picture_away(running: &[Running]) {
++    if running.is_empty() {
++        let mut guard = BIG_PICTURE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
++        guard.tries.clear();
++        return;
++    }
++    let front = unsafe { GetForegroundWindow() } as isize;
++    let now = Instant::now();
++    let candidate = {
++        let mut guard = BIG_PICTURE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
++        let mut picked = None;
++        for window in windows(&Client::Steam, true) {
++            if !is_big_picture_title(&window.title) { continue; }
++            let tries = guard.tries.get(&window.identity()).copied().unwrap_or(0);
++            if should_close_big_picture(now, guard.last_attempt, true, window.handle == front, window.owner, tries) {
++                guard.last_attempt = Some(now);
++                guard.tries.insert(window.identity(), tries + 1);
++                picked = Some(window);
++                break;
++            }
++        }
++        picked
++    };
++    if let Some(window) = candidate {
++        request_exit_big_picture(&window, "during-game");
++    }
++}
++
++/// Called after Aster reclaims focus from Steam Big Picture on a Guide/Home press.
++pub(crate) fn close_big_picture_after_home(hwnd: isize) {
++    let handle = hwnd as HWND;
++    if handle.is_null() { return; }
++    let Some(window) = Window::read(handle, true) else { return; };
++    if !is_big_picture_title(&window.title) { return; }
++    if !exe_of(window.process).is_some_and(|path| Client::Steam.matches(&path)) { return; }
++    let front = unsafe { GetForegroundWindow() } as isize;
++    let now = Instant::now();
++    let allowed = {
++        let mut guard = BIG_PICTURE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
++        let tries = guard.tries.get(&window.identity()).copied().unwrap_or(0);
++        if should_close_big_picture(now, guard.last_attempt, true, window.handle == front, window.owner, tries) {
++            guard.last_attempt = Some(now);
++            guard.tries.insert(window.identity(), tries + 1);
++            true
++        } else {
++            false
++        }
++    };
++    if allowed {
++        request_exit_big_picture(&window, "home-conflict");
++    }
++}
++
+ pub(super) fn game_closed(id: &str, ubisoft: bool, from_aster: bool) {
+     if id.starts_with("steam:") {
+         if let Some(quiet) = STEAM_QUIET.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+@@ -915,6 +1020,7 @@ pub(super) fn close_finished(running: &[Running]) -> bool {
+     if !crate::app_controller::input_desktop_matches() { return false; }
+     hide_ubisoft_sync(running);
+     keep_steam_away(running);
++    keep_big_picture_away(running);
+     let returned = put_away_partner_front(running);
+     let mut closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+     closed.retain(|source, cleanup| {
+@@ -957,6 +1063,22 @@ mod tests {
+         assert!(!new_steam_status(&Window { class: "#32770".into(), ..window }, &empty));
+     }
+ 
++    #[test]
++    fn background_big_picture_closes_during_any_game_but_never_in_front() {
++        assert!(is_big_picture_title("Steam Big Picture Mode"));
++        assert!(is_big_picture_title("  steam big picture mode  "));
++        assert!(!is_big_picture_title("Steam"));
++        assert!(!is_big_picture_title("Steam Friends"));
++        let now = Instant::now();
++        assert!(should_close_big_picture(now, None, true, false, 0, 0));
++        assert!(!should_close_big_picture(now, None, true, true, 0, 0));
++        assert!(!should_close_big_picture(now, None, true, false, 7, 0));
++        assert!(!should_close_big_picture(now, None, false, false, 0, 0));
++        assert!(!should_close_big_picture(now, None, true, false, 0, BIG_PICTURE_TRIES));
++        assert!(!should_close_big_picture(now, Some(now), true, false, 0, 0));
++        assert!(should_close_big_picture(now + BIG_PICTURE_COOLDOWN, Some(now), true, false, 0, 1));
++    }
++
+     #[test]
+     fn ubisoft_sync_hides_only_known_progress_titles() {
+         for title in ["Ubisoft Connect", "UPLAY", "Ubisoft Connect PC",
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index c1d138a..b7cf0d4 100644
+index c1d138a..783f215 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -2185,7 +2185,43 @@ async fn get_epic_achievement_catalog(state: State<'_, AppState>, id: String) ->
+@@ -452,7 +452,7 @@ fn snapshot_inner(state: &AppState, include_covers: bool) -> Vec<Game> {
+     let custom: std::collections::HashSet<_> = linked_folders::visible_custom(&user).map(|entry| entry.id.as_str()).collect();
+     games.retain(|game| {
+         if game.source == "xbox" && matches!(&game.launch, model::Launch::Uri { uri } if uri.rsplit_once('!').is_some_and(|(_, id)| gamepass::stub_app(id))) { return false; }
+-        if game.id.starts_with("app:") { return apps.contains(&game.source_id); }
++        if game.id.starts_with("app:") { return game.source == "launcher" || apps.contains(&game.source_id); }
+         if game.id.starts_with("custom:") { return custom.contains(game.source_id.as_str()); }
+         true
+     });
+@@ -688,6 +688,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
+     }
+     let edge = apps::edge();
+     scan.games.extend(shown.iter().map(|a| apps::game_of(a, edge.as_deref())));
++    scan.games.extend(apps::installed_launchers(&icons));
+     scan.asset_dirs.extend(shown.iter().filter_map(|a| a.location.as_ref().map(std::path::PathBuf::from)));
+     scan.asset_dirs.push(icons);
+     allow_assets(app, &scan.asset_dirs);
+@@ -765,7 +766,7 @@ fn rescan(app: &AppHandle, local_only: bool) {
+         let mut included = std::collections::HashSet::new();
+         let current_apps: std::collections::HashSet<_> = user.apps.iter().map(apps::AppEntry::id).collect();
+         scan.games.retain_mut(|game| {
+-            if game.id.starts_with("app:") { return current_apps.contains(&game.source_id); }
++            if game.id.starts_with("app:") { return game.source == "launcher" || current_apps.contains(&game.source_id); }
+             if game.source != "custom" || game.is_app() { return true; }
+             let Some(entry) = custom.get(game.source_id.as_str()) else { return false };
+             if entry.rom_path.is_some() && game.emulated_title_path == entry.rom_path {
+@@ -2185,7 +2186,43 @@ async fn get_epic_achievement_catalog(state: State<'_, AppState>, id: String) ->
  #[tauri::command]
  async fn get_achievements(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<Vec<model::Achievement>, String> {
      if library::launchers::has_lists(&id) {
@@ -256,6 +953,28 @@ index c1d138a..b7cf0d4 100644
      }
      let game = snapshot(&state).into_iter().find(|game| game.id == id).or_else(|| {
          state.cache.lock().unwrap().gamepass.games.iter().find(|game| game.id == id).cloned()
+@@ -3454,6 +3491,9 @@ async fn remove_library_entry_and_snapshot(app: AppHandle, id: String, prefix: &
+ /// Takes an app off the Apps tab for good: a known one doesn't come back by itself.
+ #[tauri::command]
+ async fn remove_app(app: AppHandle, id: String) -> Result<Vec<Game>, String> {
++    if id.starts_with("app:launcher-") {
++        return Err("Built-in launchers cannot be removed".into());
++    }
+     remove_library_entry_and_snapshot(app, id, "app:").await
+ }
+ 
+@@ -4681,8 +4721,11 @@ pub fn run() {
+             power_settings::power_settings_set_plan,
+             power_settings::power_settings_set_boost,
+             power_settings::power_settings_set_profile,
++            handheld::ally_game_bar_available,
++            handheld::open_ally_game_bar,
+             handheld::handheld_status,
+             handheld::handheld_set_limit,
++            handheld::handheld_set_mode,
+             handheld::handheld_set_charge,
+             amd_controls::amd_controls_status,
+             amd_controls::amd_controls_set,
 diff --git a/src-tauri/src/library/launchers.rs b/src-tauri/src/library/launchers.rs
 index 246f355..1f875fb 100644
 --- a/src-tauri/src/library/launchers.rs
@@ -1823,6 +2542,307 @@ index 4d8d324..d092047 100644
          : hold === "idle" ? t("No progress while a game is running")
          : waitingForUpdate && !install.queuePosition ? t("Update queued") : (game && launcherInstallStatus(game, install)) ?? installLabel(install),
        // No speed while the store checks files or waits to try again: nothing is coming down.
+diff --git a/src/artworkFilters.ts b/src/artworkFilters.ts
+index da0600e..9a7a970 100644
+--- a/src/artworkFilters.ts
++++ b/src/artworkFilters.ts
+@@ -101,6 +101,10 @@ export function artworkMatches(item: ArtworkOption, filter: ArtworkFilters, kind
+   if (filter.content && item.contentKind !== filter.content && provider !== "steamgriddb") return false;
+   const width = item.width ?? 0;
+   const height = item.height ?? 0;
++  if (kind === "cover" && width > 0 && height > 0) {
++    const aspect = width / height;
++    if (aspect >= .91 && aspect <= 1.1) return false;
++  }
+   if (filter.aspect) {
+     if (!width || !height) return false;
+     const aspect = width / height;
+diff --git a/src/components/ArtPicker.tsx b/src/components/ArtPicker.tsx
+index 7326892..75f115c 100644
+--- a/src/components/ArtPicker.tsx
++++ b/src/components/ArtPicker.tsx
+@@ -513,7 +513,9 @@ backdrop?: { current?: string;
+       }] : []),
+       ...(provider === "steamgriddb" ? [
+         ...(artworkDimensions[filterKind].length ? [chooseMultiple("sizes", "dimensions", "Resolution",
+-          artworkDimensions[filterKind].filter((size) => kind !== "square_cover" || ["512x512", "1024x1024"].includes(size))
++          artworkDimensions[filterKind].filter((size) => kind === "square_cover"
++            ? ["512x512", "1024x1024"].includes(size)
++            : kind !== "cover" || !["512x512", "1024x1024"].includes(size))
+             .map((size) => [size, size.replace("x", " × ")] as const))] : []),
+         chooseMultiple("styles", "style", "Style", artworkStyles[filterKind]),
+         { id: "type", title: t("Motion"), style: "choice" as const, options: [
+@@ -532,7 +534,7 @@ backdrop?: { current?: string;
+         [chooseMultiple("mimes", "mime", "File format", artworkFormats[filterKind])] : []),
+       ...(sourceContent.has(provider) && kind === "hero" ?
+         [choose("content", "Content type", [["artwork", "Artwork"], ["screenshot", "Screenshot"]])] : []),
+-      ...(kind === "cover" ? [choose("aspect", "Aspect ratio", [["portrait", "Portrait"], ["square", "Square"], ["landscape", "Landscape"]])] : []),
++      ...(kind === "cover" ? [choose("aspect", "Aspect ratio", [["portrait", "Portrait"], ["landscape", "Landscape"]])] : []),
+       choose("minimum", "Minimum resolution", artworkQuality[filterKind].map((value) => [value, `${value} px`] as const)),
+     ] : []),
+   ];
+diff --git a/src/components/ControlCenterWidgets.tsx b/src/components/ControlCenterWidgets.tsx
+index bbef421..5c0b7be 100644
+--- a/src/components/ControlCenterWidgets.tsx
++++ b/src/components/ControlCenterWidgets.tsx
+@@ -154,7 +154,7 @@ export function WidgetPageContent({ id, back, leave, device, quickPage, article,
+     case "weather": return <WeatherWidget back={back} priority={CENTER_PRIORITY + 1} />;
+     case "news": return <NewsWidget back={back} initialArticle={article} />;
+     case "music": return <ControlCenterMusic back={back} leave={leave} active priority={CENTER_PRIORITY + 1} />;
+-    case "audio": return <QuickSettingsWidget back={back} device={device} openApp={(app) => openWidgetApp(app, appRunning(app), leave)} initialPage={quickPage} priority={CENTER_PRIORITY + 1} />;
++    case "audio": return <QuickSettingsWidget leave={leave} back={back} device={device} openApp={(app) => openWidgetApp(app, appRunning(app), leave)} initialPage={quickPage} priority={CENTER_PRIORITY + 1} />;
+     case "lossless": return <LosslessWidget back={back} priority={CENTER_PRIORITY + 1} />;
+     case "opensense": return <OpenSenseWidget back={back} priority={CENTER_PRIORITY + 1} />;
+     case "apps": return <AppsWidget back={back} leave={leave} />;
+@@ -188,7 +188,7 @@ export function WidgetPreview({ id, active, inside, onPaged, leave, expand, open
+     case "activity": return <GameSessionPreview selected={recentId} select={selectRecent} open={openRecent} inside={inside} onPaged={onPaged} />;
+     case "notifications": return <NotificationPreview />;
+     case "friends": return <FriendsPreview active={active} leave={leave} expand={expand} />;
+-    case "audio": return <QuickSettingsPreview active={active} device={device} openPage={openQuickPage} openApp={(app) => openWidgetApp(app, appRunning(app), leave)} priority={CENTER_PRIORITY + 1} />;
++    case "audio": return <QuickSettingsPreview leave={leave} active={active} device={device} openPage={openQuickPage} openApp={(app) => openWidgetApp(app, appRunning(app), leave)} priority={CENTER_PRIORITY + 1} />;
+     case "lossless": return <LosslessPreview active={active} priority={CENTER_PRIORITY + 1} />;
+     case "opensense": return <OpenSensePreview />;
+     case "apps": return <AppsPreview leave={leave} />;
+diff --git a/src/components/GameQuickMenu.tsx b/src/components/GameQuickMenu.tsx
+index dbb566e..6371722 100644
+--- a/src/components/GameQuickMenu.tsx
++++ b/src/components/GameQuickMenu.tsx
+@@ -817,7 +817,7 @@ function GameMenuPages({ game, onClose }: { game: Game; onClose: () => void }) {
+       ...(isEmulatedGame && known.settings && !opened.settings ? [emulation] : []),
+       ...(isEmulatedGame && known.enhancements && !opened.enhancements ? [enhancements] : []),
+     ] : []),
+-    ...(appMenu && libraryGame ? [{ id: "remove-app", label: t("Remove"),
++    ...(appMenu && libraryGame && !current.tags?.includes("launcher") ? [{ id: "remove-app", label: t("Remove"),
+       icon: <path d="M4 6h16M9 6V3h6v3M6 6l1 14h10l1-14M10 10v6m4-6v6" />, run: () => setRemovalOpen(true) }] : []),
+   ];
+   const properties: Item[] = [
+diff --git a/src/components/QuickSettingsControls.tsx b/src/components/QuickSettingsControls.tsx
+index bdea81c..b9c7f6f 100644
+--- a/src/components/QuickSettingsControls.tsx
++++ b/src/components/QuickSettingsControls.tsx
+@@ -56,6 +56,7 @@ declare module "../types" {
+ 
+ const MAX_PINS = 6;
+ const DEFAULT_PINS = ["volume", "microphone", "brightness", "speakers", "system", "power"];
++const HANDHELD_DEFAULT_PINS = ["volume", "brightness", "handheld:mode", "handheld:power", "refresh", "handheld:charge", "system"];
+ const retiredPins = new Set(["theme", "accent", "hero", "trailer", "ambient", "compact", "date", "clock", "amd"]);
+ // Andrea, 27 Dec: Lossless Scaling is a widget of its own, never a second copy here.
+ const isRetired = (id: string) => retiredPins.has(id) || id.startsWith("lossless:");
+@@ -109,12 +110,13 @@ function deviceLevel(channel: Channel, label: string, icon: string, value: numbe
+ }
+ 
+ function useOptions({ quick, audio, selectAudio, selectSpatialAudio, setLevel }: QuickDevice, openPage: (page: QuickPage) => void,
+-  openApp: (app: Game) => void, display: DisplayControls, details = false, host?: RefObject<HTMLElement | null>): Record<Group, Control[]> {
++  openApp: (app: Game) => void, leave: (action: () => void) => void, display: DisplayControls, details = false, host?: RefObject<HTMLElement | null>): Record<Group, Control[]> {
+   const settings = useStore((state) => state.settings);
+   const prefs = settings?.aster;
+   const savedPins = usePins();
++  const hasCustomPins = useStore((state) => !!state.settings?.aster?.quickPins);
+   const power = usePowerControls(isTauri && (details || savedPins.some(isPowerControl)), host);
+-  const handheld = useHandheldControls(details || savedPins.some(isHandheldControl), openApp);
++  const handheld = useHandheldControls(details || !hasCustomPins || savedPins.some(isHandheldControl), openApp, leave);
+   const radeon = useRadeonControls(details || savedPins.some((id) => id.startsWith("amd:")));
+   const nvidia = useNvidiaControls(details || savedPins.some((id) => id.startsWith("nvidia:")));
+   const hdr = display.hdr;
+@@ -180,7 +182,7 @@ const LISTENING = { hidden: false, defaultView: null, addEventListener() {}, rem
+ export function useEveryControl() {
+   const display = useDisplayControls(isTauri);
+   const device = useDeviceControls(isTauri, true, LISTENING);
+-  const options = useOptions(device, () => {}, () => {}, display, true);
++  const options = useOptions(device, () => {}, () => {}, action => action(), display, true);
+   const lossless = useLosslessTiles(true);
+   return { controls: [...Object.values(options).flat(), ...lossless], keep: display.finish };
+ }
+@@ -388,7 +390,7 @@ function PrimePins() {
+   const saved = usePins();
+   const display = useDisplayControls(saved.some(id => displayPins.has(id)));
+   const device = useDeviceControls(true, saved.some(id => ["audio-output", "audio-input", "microphone", "spatial-audio"].includes(id)));
+-  const options = Object.values(useOptions(device, () => {}, () => {}, display)).flat();
++  const options = Object.values(useOptions(device, () => {}, () => {}, () => {}, display)).flat();
+   usePinFaces(saved, options);
+   return null;
+ }
+@@ -410,19 +412,22 @@ export function QuickSettingsPrimer({ open }: { open: boolean }) {
+   return reading && !open ? <PrimePins /> : null;
+ }
+ 
+-export function QuickSettingsPreview({ active, priority, device, openPage, openApp }: {
+-  active: boolean; priority: number; device: QuickDevice; openPage: (page: QuickPage | null) => void; openApp: (app: Game) => void;
++export function QuickSettingsPreview({ leave, active, priority, device, openPage, openApp }: {
++  active: boolean; priority: number; device: QuickDevice; openPage: (page: QuickPage | null) => void; openApp: (app: Game) => void; leave: (action: () => void) => void;
+ }) {
++  const stored = useStore((state) => state.settings?.aster?.quickPins);
+   const saved = usePins();
+-  const display = useDisplayControls(isTauri && saved.some((id) => displayPins.has(id)));
++  const display = useDisplayControls(isTauri && (!stored || saved.some((id) => displayPins.has(id))));
+   const root = useRef<HTMLDivElement>(null);
+-  const options = Object.values(useOptions(device, openPage, openApp, display, false, root)).flat();
++  const options = Object.values(useOptions(device, openPage, openApp, leave, display, false, root)).flat();
++  const effectiveSaved = !stored && options.some((control) => control.id === "handheld:mode" || control.id === "handheld:power")
++    ? HANDHELD_DEFAULT_PINS : saved;
+   const [editing, setEditing] = useState<string | null>(null);
+   const [draft, setDraft] = useState<string[] | null>(null);
+   const [moving, setMoving] = useState<string | null>(null);
+   const choices = useQuickChoice(options, root, priority, active);
+   const reduced = useReducedMotion();
+-  const pins = draft ?? saved;
++  const pins = draft ?? effectiveSaved;
+   const faces = usePinFaces(pins, options);
+   // Keep the first six configured slots. Extra preferences can replace a
+   // missing device only if it has no remembered face.
+@@ -486,7 +491,7 @@ export function QuickSettingsPreview({ active, priority, device, openPage, openA
+     if (!id) return false;
+     if (shown.filter(Boolean).length < 2) return "edge";
+     setEditing(null);
+-    setDraft(saved);
++    setDraft(effectiveSaved);
+     setMoving(id);
+   }, priority, active || !!draft);
+   useHints(draft ? [["dpad", "Move"], ["x", "Confirm"], ["y", "Remove"], ["b", "Cancel"]]
+@@ -604,9 +609,9 @@ export function LosslessWidget({ back, priority }: { back: () => void; priority:
+   </section></div>;
+ }
+ 
+-export function QuickSettingsWidget({ back, priority, device, openApp, initialPage = null }: {
++export function QuickSettingsWidget({ leave, back, priority, device, openApp, initialPage = null }: {
+   back: () => void;
+-  openApp: (app: Game) => void;
++  openApp: (app: Game) => void; leave: (action: () => void) => void;
+   priority: number;
+   device: QuickDevice;
+   initialPage?: QuickPage | null;
+@@ -619,7 +624,7 @@ export function QuickSettingsWidget({ back, priority, device, openApp, initialPa
+   const [status, setStatus] = useState("");
+   const pins = usePins();
+   const display = useDisplayControls(isTauri && !page);
+-  const options = useOptions(device, setPage, openApp, display, !page, pageFrame);
++  const options = useOptions(device, setPage, openApp, leave, display, !page, pageFrame);
+   const visible = visiblePins(pins, Object.values(options).flat()).map(({ id }) => id);
+   const board = useRef<HTMLDivElement>(null);
+   const choices = useQuickChoice(options[group], board, priority, !page);
+diff --git a/src/components/SettingsShortcutIcon.tsx b/src/components/SettingsShortcutIcon.tsx
+index cca874d..93416ba 100644
+--- a/src/components/SettingsShortcutIcon.tsx
++++ b/src/components/SettingsShortcutIcon.tsx
+@@ -159,7 +159,9 @@ const settingsIcons: Record<string, string> = {
+   "power-plan": "adjustments-bolt",
+   "power-boost": "bolt",
+   "power-downloads": "moon-off",
++  "handheld:mode": "bolt",
+   "handheld:power": "gauge",
++  "handheld:gamebar": "brand-xbox",
+   "handheld:charge": "shield-bolt",
+   "handheld:app:": "device-gamepad-2",
+   "windows-update": "download",
+diff --git a/src/handheldControls.test.mjs b/src/handheldControls.test.mjs
+index d382343..d313098 100644
+--- a/src/handheldControls.test.mjs
++++ b/src/handheldControls.test.mjs
+@@ -25,7 +25,7 @@ test("a limit past what the device takes now stays on the slider", () => {
+ test("the panel asks for nothing the native side does not have", () => {
+   const native = read("../src-tauri/src/handheld.rs");
+   const commands = [...source.matchAll(/invoke<[^>]+>\("(\w+)"/g)].map(match => match[1]);
+-  assert.deepEqual([...new Set(commands)].sort(), ["handheld_set_charge", "handheld_set_limit", "handheld_status"]);
++  assert.deepEqual([...new Set(commands)].sort(), ["ally_game_bar_available", "handheld_set_charge", "handheld_set_limit", "handheld_set_mode", "handheld_status", "open_ally_game_bar"]);
+   const registered = read("../src-tauri/src/lib.rs");
+   for (const command of commands) {
+     assert.ok(native.includes(`async fn ${command}(`), command);
+@@ -33,3 +33,76 @@ test("the panel asks for nothing the native side does not have", () => {
+   }
+   assert.ok(native.includes('"aster:handheld"') && source.includes('"aster:handheld"'));
+ });
++
++test("Game Bar works without power controls and waits for the panel to close", async () => {
++  for (const available of [false, true]) {
++    let index = 0, afterClose;
++    const state = [], calls = [];
++    const hook = runInNewContext(stripTypeScriptTypes(source.replace(/^import .*$/gm, "").replaceAll("export ", "")) + "\nuseHandheldControls", {
++      useState(initial) {
++        const slot = index++;
++        return [slot in state ? state[slot] : initial, value => { state[slot] = value; }];
++      },
++      useEffect: fn => fn(), useRef: current => ({ current }), useMemo: fn => fn(),
++      useStore: () => [], t: text => text, isTauri: true, listen: async () => () => {},
++      invoke: async command => {
++        calls.push(command);
++        return command === "ally_game_bar_available" ? available : null;
++      },
++    });
++    const render = () => {
++      index = 0;
++      return hook(true, assert.fail, action => { afterClose = action; });
++    };
++    render();
++    await Promise.resolve();
++    const button = render().find(control => control.id === "handheld:gamebar");
++    assert.equal(!!button, available);
++    if (button) {
++      button.run();
++      assert.ok(!calls.includes("open_ally_game_bar"));
++      afterClose();
++      assert.equal(calls.filter(command => command === "open_ally_game_bar").length, 1);
++    }
++  }
++});
++
++test("Ally exposes interactive operating mode, power limit, battery care and Armoury Crate", async () => {
++  const app = { id: "app:asus", name: "Armoury Crate SE", kind: "app", tags: ["handheld"] };
++  const state = [], calls = [], opened = [];
++  let index = 0;
++  const hook = runInNewContext(stripTypeScriptTypes(source.replace(/^import .*$/gm, "").replaceAll("export ", "")) + "\nuseHandheldControls", {
++    useState(initial) {
++      const slot = index++;
++      return [slot in state ? state[slot] : initial, value => { state[slot] = value; }];
++    },
++    useEffect: fn => fn(), useRef: current => ({ current }), useMemo: fn => fn(),
++    useStore: () => [app], t: x => x, toast() {}, isTauri: true, listen: async () => () => {},
++    invoke: async (command, args) => {
++      calls.push([command, args]);
++      return command === "handheld_status" || command === "handheld_set_mode" ? {
++        ally: { mode: args?.mode ?? 1, limits: [25, 30, 35], plugged: false, battery: 60, remaining: 3000 },
++        charge: true, power: { watts: 25, min: 7, max: 30 },
++      } : false;
++    },
++  });
++  function render() { index = 0; return hook(true, game => opened.push(game.id), assert.fail); }
++  render();
++  await Promise.resolve();
++  const tiles = render();
++  const mode = tiles.find(tile => tile.id === "handheld:mode");
++  const power = tiles.find(tile => tile.id === "handheld:power");
++  const charge = tiles.find(tile => tile.id === "handheld:charge");
++  const armoury = tiles.find(tile => tile.id === "handheld:app:app:asus");
++  assert.equal(mode?.kind, "choice");
++  assert.equal(mode?.value, "1");
++  assert.match(mode?.detail, /Turbo.*25 W/);
++  assert.equal(power?.kind, "level");
++  assert.equal(charge?.kind, "toggle");
++  assert.match(charge?.detail, /60%.*50 min/);
++  mode.select("2");
++  await Promise.resolve();
++  assert.ok(calls.some(([cmd, args]) => cmd === "handheld_set_mode" && args?.mode === 2));
++  armoury.run();
++  assert.deepEqual(opened, ["app:asus"]);
++});
+diff --git a/src/styles.css b/src/styles.css
+index cb55b49..262f9bc 100644
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -997,7 +997,13 @@ button.stat-achievements:is(:hover, :focus-visible, .is-focused) .stat-label { c
+ .apps-scene.has-art { --ink: #fff; --ink-2: #fffC; }
+ /* Laid out like Home's shelf (request 98): the tile in focus stands first and the row slides under
+    it (Apps.tsx moves each slot). No scroll box, so nothing clips the focus glow. */
+-.apps-shelf { position: relative; flex: none; height: 11.52rem; margin: clamp(18px, 5vh, 4.5rem) 0 6.75rem; }
++.apps-shelf { position: relative; flex: none; height: 11.52rem; margin: clamp(18px, 5vh, 4.5rem) 0 6.75rem; transition: opacity 0.2s var(--ease); }
++.apps-scene.has-launchers .apps-hero { padding-block-end: 2.2rem; }
++.apps-scene.has-launchers .apps-shelf:not(.apps-launchers-shelf) { margin: clamp(10px, 2.2vh, 2rem) 0 1.9rem; }
++.apps-shelf.is-dim, .apps-launchers.is-dim { opacity: 0.58; }
++.apps-launchers { flex: none; transition: opacity 0.2s var(--ease); }
++.apps-launchers-label { margin: 0 0 0.85rem; font-size: max(12px, 1.05rem); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2); }
++.apps-launchers-shelf { margin: 0 0 4.25rem; }
+ .apps-slot { position: absolute; left: 0; bottom: 0; width: 11.52rem; transform-origin: 0% 100%; will-change: transform; }
+ .apps-shelf .app-tile { display: block; width: 100%; padding: 0; }
+ /* The whole slot grows, as a Home cover does: the frame keeps its size and is free to lean. */
 diff --git a/src/types.ts b/src/types.ts
 index 1a329c9..ee33f7e 100644
 --- a/src/types.ts
@@ -1851,6 +2871,381 @@ index 1a329c9..ee33f7e 100644
    charging: boolean;
  }
 -
+diff --git a/src/useHandheldControls.ts b/src/useHandheldControls.ts
+index 6d49228..b3fc02f 100644
+--- a/src/useHandheldControls.ts
++++ b/src/useHandheldControls.ts
+@@ -9,13 +9,25 @@ import { toast, useStore } from "./store";
+ import type { Game } from "./types";
+ 
+ type Power = { min: number; max: number; watts: number | null };
+-type Status = { power: Power | null; charge: boolean | null };
+-type HandheldControl = { id: string; label: string; icon: string } & (
++type Ally = { mode: number | null; limits: number[] | null; plugged: boolean | null; battery: number | null; remaining: number | null };
++type Status = { ally?: Ally | null; power: Power | null; charge: boolean | null };
++type HandheldControl = { id: string; label: string; icon: string; detail?: string } & (
+   | { kind: "level"; value: number; scale: RadeonScale; set: (value: number) => void; adjust: (direction: -1 | 1) => void }
+   | { kind: "toggle"; checked: boolean; run: () => void }
++  | { kind: "choice"; value: string; options: readonly { id: string; label: string }[]; select: (id: string) => void }
+   | { kind: "action"; run: () => void }
+ );
+ 
++const ALLY_MODES = [
++  { id: "2", label: "Silent" },
++  { id: "0", label: "Performance" },
++  { id: "1", label: "Turbo" },
++] as const;
++
++function allyModeLabel(mode: number | null | undefined) {
++  return mode === 2 ? "Silent" : mode === 0 ? "Performance" : mode === 1 ? "Turbo" : "ASUS";
++}
++
+ // Position 0 is «Automatic», the maker's own limits; then one watt each, from the least the device takes.
+ export function wattsAt(min: number, position: number) {
+   return position > 0 ? min + position - 1 : null;
+@@ -30,7 +42,7 @@ export const isHandheldControl = (id: string) => id.startsWith("handheld:");
+ let absent = false;
+ 
+ /** The power limit and the battery protection of a handheld PC, and its maker's own programs. Empty anywhere else. */
+-export function useHandheldControls(active: boolean, openApp: (app: Game) => void): HandheldControl[] {
++export function useHandheldControls(active: boolean, openApp: (app: Game) => void, leave: (action: () => void) => void): HandheldControl[] {
+   const games = useStore((state) => state.games);
+   const [status, setStatus] = useState<Status | null>(null);
+   const [draft, setDraft] = useState<number | null>(null);
+@@ -94,9 +106,51 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+     };
+   }, [active]);
+ 
++  // Game Bar works independently of the firmware power and charge controls.
++  const [gameBar, setGameBar] = useState(false);
++  useEffect(() => {
++    if (!active || !isTauri) return;
++    let current = true;
++    void invoke<boolean>("ally_game_bar_available").then((value) => {
++      if (current) setGameBar(value);
++    }, () => {});
++    return () => { current = false; };
++  }, [active]);
++
+   const programs = useMemo(() => games.filter((game) => game.kind === "app" && !game.hidden && game.tags?.includes("handheld")), [games]);
+ 
+   const controls: HandheldControl[] = [];
++  if (gameBar) {
++    controls.push({ id: "handheld:gamebar", label: t("Xbox Game Bar"), icon: "gamepad", kind: "action",
++      run: () => leave(() => {
++        void invoke<void>("open_ally_game_bar").catch((error) => toast(errorText(error), "warn"));
++      }) });
++  }
++  const ally = status?.ally;
++  const switchingMode = useRef(false);
++  if (ally) {
++    const modeName = allyModeLabel(ally.mode);
++    const spl = ally.limits?.[0] && ally.limits[0] > 0 ? `${ally.limits[0]} W` : "";
++    const powerSource = ally.plugged === null ? "" : ally.plugged ? "AC" : "Battery";
++    controls.push({
++      id: "handheld:mode",
++      label: "Operating mode",
++      icon: "activity",
++      kind: "choice",
++      value: ally.mode === 0 || ally.mode === 1 || ally.mode === 2 ? String(ally.mode) : "",
++      detail: [modeName, spl, powerSource].filter(Boolean).join(" · "),
++      options: ALLY_MODES,
++      select: (id) => {
++        const nextMode = Number(id);
++        if (!Number.isInteger(nextMode) || switchingMode.current) return;
++        switchingMode.current = true;
++        generation.current++;
++        void invoke<Status>("handheld_set_mode", { mode: nextMode })
++          .then((next) => { if (live.current) setStatus(next); }, (error) => toast(errorText(error), "warn"))
++          .finally(() => { switchingMode.current = false; });
++      },
++    });
++  }
+   const power = status?.power;
+   if (power) {
+     const max = power.max - power.min + 1;
+@@ -116,7 +170,12 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+   }
+   const charge = status?.charge;
+   if (charge != null) {
+-    controls.push({ id: "handheld:charge", label: t("Protect the battery"), icon: "battery", kind: "toggle", checked: charge, run: () => {
++    const batteryDetail = ally ? [
++      ally.battery !== null ? `${ally.battery}%` : "",
++      ally.plugged === true ? "Plugged in" : ally.remaining ? `~${Math.ceil(ally.remaining / 60)} min` : "",
++    ].filter(Boolean).join(" · ") : undefined;
++    controls.push({ id: "handheld:charge", label: t("Protect the battery"), icon: "battery", kind: "toggle", checked: charge,
++      detail: batteryDetail || undefined, run: () => {
+       if (charging.current) return;
+       charging.current = true;
+       generation.current++;
+diff --git a/src/views/Apps.tsx b/src/views/Apps.tsx
+index 59fc0f8..f3d2739 100644
+--- a/src/views/Apps.tsx
++++ b/src/views/Apps.tsx
+@@ -31,12 +31,12 @@ const PLUS = (
+   </svg>
+ );
+ function AppTile({ app, focused, nearby, running, starting, armed, closing, onClick, onOptions }: {
+-  app: Game; focused: boolean; nearby: boolean; running: boolean; starting: boolean; armed: boolean; closing: boolean; onClick: () => void; onOptions: () => void;
++  app: Game; focused: boolean; nearby: boolean; running: boolean; starting: boolean; armed: boolean; closing: boolean; onClick: () => void; onOptions?: () => void;
+ }) {
+   const faceLabel = useFaceLabels();
+   return (
+     <button type="button" data-ui-context="" className={`app-tile ${focused ? "is-focused" : ""}`} onClick={onClick}
+-      onContextMenu={(event) => { event.preventDefault(); onOptions(); }}
++      onContextMenu={onOptions ? (event) => { event.preventDefault(); onOptions(); } : undefined}
+       aria-label={app.name} title={app.name} tabIndex={focused ? 0 : -1}>
+       <span className="app-tile-frame" style={{ "--tile": app.color ?? undefined } as React.CSSProperties}>
+         {/* Andrea, 18 Dec: an app's artwork is a square cover, which fills its tile; until one is chosen the
+@@ -78,48 +78,81 @@ export function Apps({ active }: { active: boolean }) {
+   // Y searches among the apps: the shelf keeps only the matching ones, B shows them all again.
+   const [query, setQuery] = useState<string | null>(null);
+   const [searching, setSearching] = useState(false);
++  const isLauncherEntry = (g: Game) => !!g.tags?.includes("launcher");
+   const apps = useMemo(() => {
+     const fold = (text: string) => text.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLocaleLowerCase();
+     const words = query ? fold(query).split(/\s+/).filter(Boolean) : [];
+     return games
+-      .filter((g) => g.kind === "app" && !g.hidden)
++      .filter((g) => g.kind === "app" && !g.hidden && !isLauncherEntry(g))
+       .filter((g) => words.every((word) => fold(g.name + " " + (g.site ?? "")).includes(word)))
+       .sort((a, b) => compareAppsByUse(a, b, (x, y) => compareGames(x, y, locale())));
+   }, [games, query]);
++  const launchers = useMemo(() => {
++    const fold = (text: string) => text.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLocaleLowerCase();
++    const words = query ? fold(query).split(/\s+/).filter(Boolean) : [];
++    return games
++      .filter((g) => g.kind === "app" && isLauncherEntry(g))
++      .filter((g) => words.every((word) => fold(g.name).includes(word)))
++      .sort((a, b) => compareGames(a, b, locale()));
++  }, [games, query]);
+   const tiles = useMemo<Tile[]>(() => [...apps.map((app) => ({ kind: "app" as const, app })), { kind: "add" }], [apps]);
++  const [row, setRow] = useState<"apps" | "launchers">("apps");
+   const [selection, setSelection] = useState<{ id?: string | null; index: number }>({ index: 0 });
++  const [launcherSel, setLauncherSel] = useState<{ id?: string; index: number }>({ index: 0 });
+   const [armed, setArmed] = useState<string | null>(null);
+   const [removing, setRemoving] = useState<Game | null>(null);
+   const [adding, setAdding] = useState(false);
++  const activeRow = launchers.length > 0 ? row : "apps";
+   const selectedIndex = selection.id === null ? tiles.length - 1
+     : apps.findIndex((item) => item.id === selection.id);
+   const i = selectedIndex >= 0 ? selectedIndex : Math.min(selection.index, tiles.length - 1);
++  const launcherIndexRaw = launcherSel.id ? launchers.findIndex((item) => item.id === launcherSel.id) : -1;
++  const li = launchers.length === 0 ? 0 : launcherIndexRaw >= 0 ? launcherIndexRaw : Math.min(launcherSel.index, launchers.length - 1);
+   // Which side focus came from: the new tile swings in from there, as on Home.
+   const [dir, setDir] = useState(1);
++  const [launcherDir, setLauncherDir] = useState(1);
+   const setIndex = (index: number) => {
++    setRow("apps");
+     if (index !== i) setDir(index > i ? 1 : -1);
+     setSelection({ id: apps[index]?.id ?? null, index });
+   };
++  const setLauncherIndex = (index: number) => {
++    setRow("launchers");
++    if (index !== li) setLauncherDir(index > li ? 1 : -1);
++    setLauncherSel({ id: launchers[index]?.id, index });
++  };
+   const searchApps = (next: string | null) => {
+     if (next === query) return;
+     setQuery(next);
+     setSelection({ index: 0 });
++    setLauncherSel({ index: 0 });
++    setRow("apps");
+     if (i > 0) setDir(-1);
+   };
+   const tile = tiles[i];
+-  const app = tile.kind === "app" ? tile.app : undefined;
++  const app = activeRow === "launchers" ? launchers[li] : tile.kind === "app" ? tile.app : undefined;
++  const onLauncher = activeRow === "launchers" && !!app;
+   const isRunning = !!app && running.some((r) => r.id === app.id);
+   const closing = !!app && closingIds.includes(app.id);
+ 
+   const rem = useRem();
+   const reduceMotion = useReducedMotion();
+   const wheel = useRef({ at: 0, delta: 0 });
++  const launcherWheel = useRef({ at: 0, delta: 0 });
+   useEffect(() => api.on("app-focus-returned", (id) => {
+     if (typeof id !== "string") return;
+     const index = apps.findIndex((item) => item.id === id);
+-    if (index < 0) return;
+-    setSelection({ id, index });
+-  }), [apps]);
++    if (index >= 0) {
++      setRow("apps");
++      setSelection({ id, index });
++      return;
++    }
++    const lIndex = launchers.findIndex((item) => item.id === id);
++    if (lIndex >= 0) {
++      setRow("launchers");
++      setLauncherSel({ id, index: lIndex });
++    }
++  }), [apps, launchers]);
+ 
+   useEffect(() => {
+     if (!active) return;
+@@ -129,15 +162,16 @@ export function Apps({ active }: { active: boolean }) {
+   useEffect(() => {
+     setArmed(null);
+     setRemoving(null);
+-  }, [i, isRunning, active]);
++  }, [i, li, activeRow, isRunning, active]);
+ 
+   const open = (n: number) => {
+     const x = tiles[n];
+     if (x.kind === "add") return setAdding(true);
+     launch(x.app);
+   };
+-  const options = (game: Game, n: number) => {
+-    setIndex(n);
++  const options = (game: Game, n: number, launcher = false) => {
++    if (launcher) setLauncherIndex(n);
++    else setIndex(n);
+     useStore.setState({ gameMenu: game });
+   };
+   const close = (a: Game) => {
+@@ -151,16 +185,27 @@ export function Apps({ active }: { active: boolean }) {
+     (a) => {
+       if (a === "y" || a === "search") return setSearching(true);
+       if (a === "b" && query !== null) return searchApps(null);
+-      if (a === "menu" && app) return options(app, i);
++      if (a === "menu" && app) return options(app, onLauncher ? li : i, onLauncher);
+       switch (a) {
++        case "down":
++          return activeRow === "apps" && launchers.length > 0 ? setRow("launchers") : "edge";
++        case "up":
++          return activeRow === "launchers" ? setRow("apps") : "edge";
+         case "left":
++          if (activeRow === "launchers") return li === 0 ? "edge" : setLauncherIndex(li - 1);
+           return i === 0 ? "edge" : setIndex(i - 1);
+         case "right":
++          if (activeRow === "launchers") return li >= launchers.length - 1 ? "edge" : setLauncherIndex(li + 1);
+           return i >= tiles.length - 1 ? "edge" : setIndex(i + 1);
+         case "a":
++          if (activeRow === "launchers") {
++            if (launchers[li]) launch(launchers[li]);
++            return "silent";
++          }
+           open(i);
+           return app ? "silent" : undefined;
+         case "x":
++          if (onLauncher) return app && isRunning ? close(app) : "edge";
+           return app ? isRunning ? close(app) : setRemoving(app) : "edge";
+         default:
+           return false;
+@@ -171,9 +216,11 @@ export function Apps({ active }: { active: boolean }) {
+   );
+   const hints: Hint[] = !app
+     ? [["a", "Add app"], ["y", "Search"]]
+-    : isRunning
+-      ? [["a", "Resume"], ...(!closing ? [["x", armed ? "Confirm" : "Close app"] as Hint] : []), ["y", "Search"]]
+-      : [["a", "Open"], ["x", "Remove"], ["y", "Search"]];
++    : onLauncher
++      ? (isRunning ? [["a", "Resume"], ...(!closing ? [["x", armed ? "Confirm" : "Close app"] as Hint] : []), ["y", "Search"]] : [["a", "Open"], ["y", "Search"]])
++      : isRunning
++        ? [["a", "Resume"], ...(!closing ? [["x", armed ? "Confirm" : "Close app"] as Hint] : []), ["y", "Search"]]
++        : [["a", "Open"], ["x", "Remove"], ["y", "Search"]];
+   const searchHints: Hint[] = query !== null ? [...hints.map(([button, label]) => button === "y" ? [button, "Search apps"] as Hint : [button, label] as Hint), ["b", "Show all apps"]]
+     : hints.map(([button, label]) => button === "y" ? [button, "Search apps"] as Hint : [button, label] as Hint);
+   useHints(app ? [...searchHints, ["menu", "App options"]] : searchHints, Layer.view, active && !adding && !searching);
+@@ -182,8 +229,9 @@ export function Apps({ active }: { active: boolean }) {
+   const step = (TILE_W + GAP) * rem;
+   const extra = TILE_W * (FOCUS_SCALE - 1) * rem;
+   const xOf = (n: number) => (n - i) * step + (n > i ? extra : 0);
++  const lxOf = (n: number) => (n - li) * step + (n > li ? extra : 0);
+   const tileList = tiles.map((x, n) => {
+-    const focused = n === i;
++    const focused = activeRow === "apps" && n === i;
+     const hidden = n < i - 1 || xOf(n) > 125 * rem;
+     return <motion.div key={x.kind === "app" ? x.app.id : "add"} className="apps-slot" initial={false}
+       animate={{ x: xOf(n), scale: focused ? FOCUS_SCALE : 1, opacity: hidden ? 0 : n === i - 1 ? 0.4 : 1 }}
+@@ -191,7 +239,7 @@ export function Apps({ active }: { active: boolean }) {
+     x.kind === "app" ? (
+       <AppTile
+         app={x.app}
+-        focused={n === i}
++        focused={focused}
+         nearby={n >= i - 1 && xOf(n) <= 150 * rem}
+         running={running.some((r) => r.id === x.app.id)}
+         starting={appStarting(running, x.app.id)}
+@@ -202,26 +250,46 @@ export function Apps({ active }: { active: boolean }) {
+       />
+     ) : (
+       <AddTile
+-        focused={n === i}
++        focused={focused}
+         onClick={() => { setIndex(n); open(n); }}
+       />
+     )}</motion.div>;
+   });
++  const launcherList = launchers.map((item, n) => {
++    const focused = activeRow === "launchers" && n === li;
++    const hidden = n < li - 1 || lxOf(n) > 125 * rem;
++    return <motion.div key={item.id} className="apps-slot" initial={false}
++      animate={{ x: lxOf(n), scale: focused ? FOCUS_SCALE : 1, opacity: hidden ? 0 : n === li - 1 ? 0.4 : 1 }}
++      transition={reduceMotion ? { duration: 0 } : spring.rail}>
++      <AppTile
++        app={item}
++        focused={focused}
++        nearby={n >= li - 1 && lxOf(n) <= 150 * rem}
++        running={running.some((r) => r.id === item.id)}
++        starting={appStarting(running, item.id)}
++        armed={armed === item.id}
++        closing={closingIds.includes(item.id)}
++        onClick={() => { setLauncherIndex(n); launch(item); }}
++        onOptions={() => options(item, n, true)}
++      />
++    </motion.div>;
++  });
+ 
+   return (
+-    <main className={`apps-scene${app?.art.hero.length ? " has-art" : ""}`}>
++    <main className={`apps-scene${app?.art.hero.length ? " has-art" : ""}${launchers.length > 0 ? " has-launchers" : ""}`}>
+       {!app?.art.hero.length && <AppsBackdrop app={app} />}
+       <section className={`apps-hero${app?.site ? " is-web" : ""}`} key={`hero:${app?.id ?? "add"}`}>
+         <h1 className="apps-hero-name" aria-label={app?.name}>
+           {app?.art.logo.length ? <Img srcs={app.art.logo} trim className="apps-hero-logo" fallback={app.name} /> : app?.name ?? t("Add an app")}
+         </h1>
+         {!app && <div className="apps-hero-meta">{t("Programs, Microsoft Store apps and websites")}</div>}
++        {onLauncher && <div className="apps-hero-meta">{"Launchers"}</div>}
+       </section>
+       {query !== null && <p className="apps-search-title" role="status">
+-        {t(apps.length ? "Results for «{query}»" : "No apps match «{query}»", { query })}</p>}
++        {t(apps.length || launchers.length ? "Results for «{query}»" : "No apps match «{query}»", { query })}</p>}
+       {searching && <TextPrompt title={t("Search apps")} hint={t("Apps")} initial={query ?? ""} maxLength={60}
+         onDone={(value) => { setSearching(false); if (value !== null) searchApps(value.trim() || null); }} />}
+-      <div className="apps-shelf" data-dir={dir > 0 ? "r" : "l"} onWheel={(event) => {
++      <div className={`apps-shelf${activeRow !== "apps" ? " is-dim" : ""}`} data-dir={dir > 0 ? "r" : "l"} onWheel={(event) => {
+         // The wheel moves one tile at a time, as on Home's shelf.
+         if (!active || event.ctrlKey) return;
+         const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+@@ -237,6 +305,26 @@ export function Apps({ active }: { active: boolean }) {
+       }}>
+         {tileList}
+       </div>
++      {launchers.length > 0 && (
++        <section className={`apps-launchers${activeRow !== "launchers" ? " is-dim" : ""}`} aria-label="Launchers">
++          <div className="apps-launchers-label">{"Launchers"}</div>
++          <div className="apps-shelf apps-launchers-shelf" data-dir={launcherDir > 0 ? "r" : "l"} onWheel={(event) => {
++            if (!active || event.ctrlKey) return;
++            const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
++            if (!delta) return;
++            const now = performance.now();
++            if (now - launcherWheel.current.at > 160 || Math.sign(launcherWheel.current.delta) !== Math.sign(delta)) launcherWheel.current.delta = 0;
++            launcherWheel.current.at = now;
++            launcherWheel.current.delta += delta * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? event.currentTarget.clientWidth : 1);
++            if (Math.abs(launcherWheel.current.delta) < 48) return;
++            const next = li + Math.sign(launcherWheel.current.delta);
++            launcherWheel.current.delta = 0;
++            if (next >= 0 && next < launchers.length) setLauncherIndex(next);
++          }}>
++            {launcherList}
++          </div>
++        </section>
++      )}
+       {adding && <AddApp onClose={() => setAdding(false)} />}
+       <AnimatePresence>{active && removing && <AppRemovalConfirmation key={removing.id} name={removing.name}
+         close={() => setRemoving(null)} confirm={async () => {
 diff --git a/src/views/Details.tsx b/src/views/Details.tsx
 index 8b41498..5868872 100644
 --- a/src/views/Details.tsx

@@ -43,39 +43,34 @@ if "%TEST_ASTER_PARENT%"=="" (
  "Write-Host 'Aster 1.4.0' $env:PATCH_MODE; Write-Host 'Target:' $dir; Write-Host 'Current SHA256:' $current;" ^
  "if ($install) {" ^
  " AssertFile $src $env:APP_SHA;" ^
- " $change=$current -eq $env:APP_SHA; $upgrade=$false;" ^
- " if ($change){AssertFile $bak (Get-Content -LiteralPath $stamp -Raw).Trim()} elseif ((Test-Path -LiteralPath $bak) -and (Test-Path -LiteralPath $stamp)) {" ^
+ " $same=$current -eq $env:APP_SHA; $upgrade=$false;" ^
+ " if ($same){AssertFile $bak (Get-Content -LiteralPath $stamp -Raw).Trim(); Write-Host 'Already up to date.'; exit 0}" ^
+ " elseif ((Test-Path -LiteralPath $bak) -and (Test-Path -LiteralPath $stamp)) {" ^
  "   $original=(Get-Content -LiteralPath $stamp -Raw).Trim(); AssertFile $bak $original; $upgrade=$true;" ^
- "   Write-Host 'Previous Aster 1.4.0 patch detected. Keeping verified original backup and upgrading in place.';" ^
- "   Write-Host 'Original SHA256:' $original;" ^
+ "   Write-Host 'Previous patch detected. Keeping verified original backup and upgrading in place.';" ^
  " } else {" ^
- " foreach($p in @($bak,$stamp,$prefs)){if(Test-Path -LiteralPath $p){throw ('Restore the previous patch first. Existing file: '+$p)}};" ^
- " Write-Host 'Back up aster.exe and its hash, then replace aster.exe.'; };" ^
- " Write-Host 'Native Hydra, Kryoto and Ascendara handoffs are always on.';" ^
- " Write-Host 'A = All    1 Xbox Game Bar (Ally)    2 Ally companion (Armoury Crate)';" ^
- " [Console]::WriteLine('Choose A or numbers together (e.g. 12). Enter cancels.'); $pick=[Console]::ReadLine();" ^
- " if (!$pick){exit 0}; if ($pick -match '^(a|all)$'){$pick='12'}; if ($pick -notmatch '^[1-2]+$'){throw 'Invalid selection'};" ^
- " $names=@('gamebar','ally'); $selected=($names | Where-Object {$pick.Contains([string]([array]::IndexOf($names,$_)+1))}) -join ' ';" ^
- " Write-Host 'Save enabled modules in' $prefs ':' $selected; Write-Host 'Patched SHA256:' $env:APP_SHA;" ^
+ "   foreach($p in @($bak,$stamp)){if(Test-Path -LiteralPath $p){throw ('Restore the previous patch first. Existing file: '+$p)}};" ^
+ "   Write-Host 'Backing up original aster.exe and installing patched build...';" ^
+ " };" ^
+ " Write-Host 'Patched SHA256:' $env:APP_SHA;" ^
  "} else {" ^
  " AssertFile $app $env:APP_SHA; $original=(Get-Content -LiteralPath $stamp -Raw).Trim(); AssertFile $bak $original;" ^
- " Write-Host 'Restore the verified original and remove the selection and backup files.'; Write-Host 'Original SHA256:' $original;" ^
+ " Write-Host 'Restoring verified original aster.exe...'; Write-Host 'Original SHA256:' $original;" ^
  "};" ^
  "if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Program Files needs administrator access. Right-click the BAT and choose Run as administrator.'};" ^
  "CheckClosed; AssertFile $app $current;" ^
  "if ($install) {" ^
- " if ($change){[IO.File]::WriteAllText($prefs,$selected); Write-Host 'Selection updated. Restart Aster.'; exit 0};" ^
  " if ($upgrade){" ^
- "   try { [IO.File]::Copy($src,$app,$true); AssertFile $app $env:APP_SHA; [IO.File]::WriteAllText($prefs,$selected) }" ^
+ "   try { [IO.File]::Copy($src,$app,$true); AssertFile $app $env:APP_SHA; if (Test-Path -LiteralPath $prefs) { [IO.File]::Delete($prefs) } }" ^
  "   catch { AssertFile $bak $original; [IO.File]::Copy($bak,$app,$true); AssertFile $app $original; throw }" ^
  " } else {" ^
  "   [IO.File]::Copy($app,$bak); AssertFile $bak $current; [IO.File]::WriteAllText($stamp,$current);" ^
- "   try { [IO.File]::Copy($src,$app,$true); AssertFile $app $env:APP_SHA; [IO.File]::WriteAllText($prefs,$selected) }" ^
+ "   try { [IO.File]::Copy($src,$app,$true); AssertFile $app $env:APP_SHA; if (Test-Path -LiteralPath $prefs) { [IO.File]::Delete($prefs) } }" ^
  "   catch { AssertFile $bak $current; [IO.File]::Copy($bak,$app,$true); AssertFile $app $current; throw }" ^
  " }" ^
  "} else {" ^
  " AssertFile $bak $original; [IO.File]::Copy($bak,$app,$true); AssertFile $app $original;" ^
- " [IO.File]::Delete($prefs); [IO.File]::Delete($stamp); [IO.File]::Delete($bak)" ^
+ " if (Test-Path -LiteralPath $prefs) { [IO.File]::Delete($prefs) }; [IO.File]::Delete($stamp); [IO.File]::Delete($bak)" ^
  "}; Write-Host 'Done. Open Aster normally.'" ^
  "} catch {Write-Host 'Stopped:' $_.Exception.Message; exit 1}"
 set "RESULT=%errorlevel%"
