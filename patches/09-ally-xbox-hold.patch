@@ -1,0 +1,137 @@
+diff --git a/src-tauri/src/guide.rs b/src-tauri/src/guide.rs
+index 300cc6c..139364b 100644
+--- a/src-tauri/src/guide.rs
++++ b/src-tauri/src/guide.rs
+@@ -22,6 +22,23 @@ static PAD_CONNECTED: AtomicBool = AtomicBool::new(false);
+ static INPUT_AVAILABLE: AtomicBool = AtomicBool::new(false);
+ #[cfg(windows)]
+ static HOME_SHORTCUT: AtomicU8 = AtomicU8::new(0);
++#[cfg(windows)]
++static GUIDE_HOLD_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++#[cfg(windows)]
++fn now_epoch_ms() -> u64 {
++    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
++}
++
++#[cfg(windows)]
++fn mark_guide_hold(duration_ms: u64) {
++    GUIDE_HOLD_UNTIL_MS.store(now_epoch_ms().saturating_add(duration_ms), AtomicOrdering::Release);
++}
++
++#[cfg(windows)]
++fn task_view_guard_active() -> bool {
++    now_epoch_ms() < GUIDE_HOLD_UNTIL_MS.load(AtomicOrdering::Acquire)
++}
+ 
+ #[tauri::command]
+ pub(crate) fn guide_set_input_available(webview: tauri::Webview, available: bool, home_shortcut: Option<u8>) {
+@@ -2370,8 +2387,10 @@ mod native {
+                 }
+                 last_surface = Some((foreground as isize, foreground_renderer));
+                 let held_ms = guide_gesture.held(now).map_or(0, |held| held.as_millis());
++                if input_available && guide_down { super::mark_guide_hold(1800); }
+                 if let Some(long) = guide_gesture.sample(now, guide_down, guide_previously_down, trigger != 0 || chord_used,
+                     || !input_available || external_keyboard::dismiss(&app)).filter(|_| input_available) {
++                    if long { super::mark_guide_hold(1800); }
+                     crate::panel_hold::voice_yields();
+                     let handle = app.clone();
+                     let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis());
+@@ -3279,6 +3298,10 @@ mod native {
+ 
+     #[test]
+     fn shift_tab_is_taken_whole_and_asks_once() {
++        assert!(is_task_view_class_and_title("MultitaskingViewFrame", ""));
++        assert!(is_task_view_class_and_title("XamlExplorerHostIslandWindow", "Task View"));
++        assert!(!is_task_view_class_and_title("XamlExplorerHostIslandWindow", "Start"));
++        assert!(!is_task_view_class_and_title("Shell_TrayWnd", ""));
+         let mut held = None;
+         // Tab alone, and Alt+Shift+Tab, stay with the game and with Windows.
+         assert_eq!(panel_key_edge(&mut held, true, false, false), (false, false));
+@@ -3300,8 +3323,11 @@ mod native {
+         use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, KBDLLHOOKSTRUCT, PostThreadMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
+         thread_local!(static HELD: std::cell::Cell<(Option<bool>, u32)> = const { std::cell::Cell::new((None, 0)) });
+         if code == 0 && (*(lparam as *const KBDLLHOOKSTRUCT)).vkCode == 0x09 {
+-            let time = (*(lparam as *const KBDLLHOOKSTRUCT)).time;
+             let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
++            if down && (key_down(0x5b) || key_down(0x5c)) && super::task_view_guard_active() {
++                return 1;
++            }
++            let time = (*(lparam as *const KBDLLHOOKSTRUCT)).time;
+             let (mut held, last) = HELD.get();
+             // Windows repeats a held key within a second: after longer, its release was missed.
+             if down && time.wrapping_sub(last) > 1200 { held = None; }
+@@ -4272,9 +4298,64 @@ mod native {
+ 
+     // Steam also receives the physical button. A passive Steam window may activate
+     // between button down and button up, or just after the panel becomes visible.
++    fn is_task_view_class_and_title(class_name: &str, title: &str) -> bool {
++        class_name.eq_ignore_ascii_case("MultitaskingViewFrame")
++            || (class_name.eq_ignore_ascii_case("XamlExplorerHostIslandWindow")
++                && title.to_ascii_lowercase().contains("task view"))
++    }
++
++    fn is_task_view_window(hwnd: HWND) -> bool {
++        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW};
++        if hwnd.is_null() { return false; }
++        let mut class_buf = [0u16; 128];
++        let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
++        if class_len <= 0 { return false; }
++        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
++        let mut title_buf = [0u16; 128];
++        let title_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
++        let title = if title_len > 0 { String::from_utf16_lossy(&title_buf[..title_len as usize]) } else { String::new() };
++        is_task_view_class_and_title(&class_name, &title)
++    }
++
++    fn dismiss_task_view_key() {
++        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
++            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_ESCAPE,
++        };
++        let make = |flags| INPUT {
++            r#type: INPUT_KEYBOARD,
++            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_ESCAPE, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
++        };
++        let inputs = [make(0), make(KEYEVENTF_KEYUP)];
++        unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32); }
++    }
++
++    /// Windows 11 25H2+ / ROG Xbox Ally intercepts a held Xbox button (~650-1000 ms) to open
++    /// Task View. Watch briefly after a Guide hold fires; if Task View took the foreground
++    /// (bypassing our keyboard hook), dismiss it with Escape and bring Aster's dashboard forward.
++    fn guard_task_view_after_hold(app: AppHandle) {
++        super::mark_guide_hold(1800);
++        let _ = std::thread::Builder::new().name("task-view-guard".into()).spawn(move || {
++            let deadline = Instant::now() + Duration::from_millis(1800);
++            while Instant::now() < deadline {
++                let front = unsafe { GetForegroundWindow() };
++                if is_task_view_window(front) {
++                    dismiss_task_view_key();
++                    std::thread::sleep(Duration::from_millis(90));
++                    let handle = app.clone();
++                    let _ = app.run_on_main_thread(move || show(&handle, true, false));
++                    crate::log::info("Home held: dismissed Windows Task View and restored Aster dashboard");
++                    return;
++                }
++                std::thread::sleep(Duration::from_millis(60));
++            }
++        });
++    }
++
+     fn show_pad_home(app: &AppHandle, dashboard: bool, origin: Option<HomeOrigin>) {
+         let Some(origin) = origin.filter(|_| !presented() && super::input_available()) else {
+-            return show(app, dashboard, false);
++            show(app, dashboard, false);
++            if dashboard { guard_task_view_after_hold(app.clone()); }
++            return;
+         };
+         let front = unsafe { GetForegroundWindow() };
+         let conflict = steam_took_home(app, origin, front);
+@@ -4286,6 +4367,7 @@ mod native {
+             crate::log::info(&format!("Home Steam activation before panel: restored={restored}"));
+         }
+         show(app, dashboard, false);
++        if dashboard { guard_task_view_after_hold(app.clone()); }
+         super::steam_home::check(app, origin.game, conflict);
+ 
+         // Windows may refuse to activate the game before Aster owns the
