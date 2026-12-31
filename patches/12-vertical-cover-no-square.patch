@@ -1,0 +1,68 @@
+diff --git a/src-tauri/src/art.rs b/src-tauri/src/art.rs
+index 245ebcc..a7aa440 100644
+--- a/src-tauri/src/art.rs
++++ b/src-tauri/src/art.rs
+@@ -801,6 +801,7 @@ async fn choices_with_matching(key: &str, kind: &str, store_path: Option<String>
+     };
+     let valid_shape = |item: &Value| match kind {
+         "cover" if exact => verified_portrait_dimensions(item),
++        "cover" => !is_square_aspect(item),
+         "square_cover" if filters.emulation_square => square_dimensions(item, 8..=8192),
+         "square_cover" => verified_square_dimensions(item),
+         _ => true,
+@@ -897,6 +898,16 @@ async fn choices_with_matching(key: &str, kind: &str, store_path: Option<String>
+     Ok(ChoicePage { options, next, fingerprint })
+ }
+ 
++fn is_square_aspect(item: &Value) -> bool {
++    match (item.get("width").and_then(Value::as_u64), item.get("height").and_then(Value::as_u64)) {
++        (Some(width), Some(height)) if width > 0 && height > 0 => {
++            let aspect = width as f64 / height as f64;
++            (0.91..=1.1).contains(&aspect)
++        }
++        _ => false,
++    }
++}
++
+ fn verified_portrait_dimensions(item: &Value) -> bool {
+     match (item.get("width").and_then(Value::as_u64), item.get("height").and_then(Value::as_u64)) {
+         (Some(width), Some(height)) => width >= 64 && height > width && height <= 4096 && height <= 2 * width,
+diff --git a/src/artworkFilters.ts b/src/artworkFilters.ts
+index da0600e..9a7a970 100644
+--- a/src/artworkFilters.ts
++++ b/src/artworkFilters.ts
+@@ -101,6 +101,10 @@ export function artworkMatches(item: ArtworkOption, filter: ArtworkFilters, kind
+   if (filter.content && item.contentKind !== filter.content && provider !== "steamgriddb") return false;
+   const width = item.width ?? 0;
+   const height = item.height ?? 0;
++  if (kind === "cover" && width > 0 && height > 0) {
++    const aspect = width / height;
++    if (aspect >= .91 && aspect <= 1.1) return false;
++  }
+   if (filter.aspect) {
+     if (!width || !height) return false;
+     const aspect = width / height;
+diff --git a/src/components/ArtPicker.tsx b/src/components/ArtPicker.tsx
+index 7326892..75f115c 100644
+--- a/src/components/ArtPicker.tsx
++++ b/src/components/ArtPicker.tsx
+@@ -513,7 +513,9 @@ backdrop?: { current?: string;
+       }] : []),
+       ...(provider === "steamgriddb" ? [
+         ...(artworkDimensions[filterKind].length ? [chooseMultiple("sizes", "dimensions", "Resolution",
+-          artworkDimensions[filterKind].filter((size) => kind !== "square_cover" || ["512x512", "1024x1024"].includes(size))
++          artworkDimensions[filterKind].filter((size) => kind === "square_cover"
++            ? ["512x512", "1024x1024"].includes(size)
++            : kind !== "cover" || !["512x512", "1024x1024"].includes(size))
+             .map((size) => [size, size.replace("x", " × ")] as const))] : []),
+         chooseMultiple("styles", "style", "Style", artworkStyles[filterKind]),
+         { id: "type", title: t("Motion"), style: "choice" as const, options: [
+@@ -532,7 +534,7 @@ backdrop?: { current?: string;
+         [chooseMultiple("mimes", "mime", "File format", artworkFormats[filterKind])] : []),
+       ...(sourceContent.has(provider) && kind === "hero" ?
+         [choose("content", "Content type", [["artwork", "Artwork"], ["screenshot", "Screenshot"]])] : []),
+-      ...(kind === "cover" ? [choose("aspect", "Aspect ratio", [["portrait", "Portrait"], ["square", "Square"], ["landscape", "Landscape"]])] : []),
++      ...(kind === "cover" ? [choose("aspect", "Aspect ratio", [["portrait", "Portrait"], ["landscape", "Landscape"]])] : []),
+       choose("minimum", "Minimum resolution", artworkQuality[filterKind].map((value) => [value, `${value} px`] as const)),
+     ] : []),
+   ];
