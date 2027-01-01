@@ -10,6 +10,12 @@ Branch: feature/game-streaming-preparation. Experimental only — do not release
 - In-memory last successful library by client and host; stale libraries cannot launch. Nightjar existing cached PNG/JPEG covers under its known art folder, bounded dimensions and byte budgets; fallback to an unambiguous matching local Aster cover or initials. No extra artwork retrieval by Aster.
 - Owned child process observation, client-open status (not a confirmed stream), controller input only in focused Aster view, conservative focus return. Native client owns rendering and controller. No stream termination, remote quit, host admin API, or local game/playtime attribution.
 
+## Library and controller review
+
+The tab uses Aster’s Library layout, SectionRibbon, theme colours, search dialog, loader and controller hints. LB/RB switch PCs and clients. The grid follows available space. Selection follows a game across refreshes. Stale replies are ignored when changing hosts. Cover lookup uses a single index of visible local games. The cache retains up to eight host catalogues in memory.
+
+Moonlight v6.2.0 [matches CLI launches by title](https://github.com/moonlight-stream/moonlight-qt/blob/v6.2.0/app/cli/startstream.cpp). Its CSV Direct Launch field is metadata and no longer disables ordinary games. Duplicate or hidden entries and changed game identities remain guarded.
+
 ## Remaining work / limitations
 
 - No Rust compiler, frontend dependencies, Windows or actual handheld were available in the implementation workspace. The patch was applied to a clean reconstruction of the relevant pinned upstream files plus the existing patch; it is not a verified Windows build.
@@ -21,9 +27,9 @@ Branch: feature/game-streaming-preparation. Experimental only — do not release
 
 ## Checks actually run
 
-- Existing Node protocol reference tests: 19/19 passed.
+- Node protocol and navigation tests passed (19 reference cases and 3 tests exercising the patched TypeScript helper). Run `node --test game-streaming/*.test.mjs` with Node 24.
 - Native patch `git diff --check` and `git apply --check`/apply against reconstructed patched baseline: passed.
-- Node syntax check of typed API wrapper: passed (not a full TypeScript build).
+- All eight changed TS/TSX files passed Babel syntax transformation. Type checking and live UI rendering remain unverified.
 
 ## Windows local acceptance
 

@@ -1,9 +1,9 @@
 diff --git a/src-tauri/src/game_streaming.rs b/src-tauri/src/game_streaming.rs
 new file mode 100644
-index 0000000..08d77c3
+index 0000000..bacc7bc
 --- /dev/null
 +++ b/src-tauri/src/game_streaming.rs
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,411 @@
 +// Aster, © 2026 LoZazaMastro. GPL-3.0-or-later with the terms in NOTICE.md: keep this line.
 +// Existing-client integration. No installer, pairing, host API, config writes or shell.
 +use serde::{Deserialize, Serialize};
@@ -107,7 +107,7 @@ index 0000000..08d77c3
 +    Ok(Snapshot { games, live:true, warning:None })
 +}
 +fn args_for(client: &str, host: &Host, game: &Game, snapshot: &Snapshot) -> Reply<Vec<String>> {
-+    if !snapshot.live || game.hidden || !game.direct || !safe(&host.id) || matches!(host.status.as_str(),"away"|"unpaired") {
++    if !snapshot.live || game.hidden || !safe(&host.id) || matches!(host.status.as_str(),"away"|"unpaired") {
 +        return Err(err("Game is not currently available"));
 +    }
 +    if client=="nightjar" && host.status=="playing" &&
@@ -134,6 +134,7 @@ index 0000000..08d77c3
 +    use winreg::{enums::*, RegKey};
 +    const MAX: usize = 4*1024*1024;
 +    fn existing(path: PathBuf, expected: &str) -> Option<PathBuf> {
++        if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) { return None; }
 +        let info = std::fs::symlink_metadata(&path).ok()?;
 +        if !info.is_file() || info.file_attributes() & 0x400 != 0 { return None; }
 +        let parent = path.parent()?;
@@ -236,14 +237,16 @@ index 0000000..08d77c3
 +    fn nightjar_art(raw: &str, snapshot: &mut Snapshot) {
 +        use base64::Engine;
 +        let Some(root) = std::env::var_os("APPDATA").map(PathBuf::from).map(|p|p.join("Nightjar/config/art")) else {return};
-+        let Ok(root)=root.canonicalize() else {return};
++        let expected = root;
++        let Ok(root)=expected.canonicalize() else {return};
 +        let Ok(data)=envelope(raw) else {return};
 +        let Some(rows)=data["games"].as_array() else {return};
 +        let mut budget=1024*1024usize;
 +        for (game,row) in snapshot.games.iter_mut().zip(rows) {
 +            if game.hidden || budget==0 {continue;}
 +            let Some(path)=row["cover"].as_str().map(PathBuf::from) else {continue};
-+            if !path.is_absolute() {continue;}
++            if !path.starts_with(&expected) || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {continue;}
++            if path.ancestors().any(|p|std::fs::symlink_metadata(p).map_or(true,|m|m.file_attributes() & 0x400 != 0)) {continue;}
 +            let Ok(meta)=std::fs::symlink_metadata(&path) else {continue};
 +            if !meta.is_file() || meta.file_attributes() & 0x400 != 0 || meta.len()>256*1024 {continue;}
 +            let Ok(path)=path.canonicalize() else {continue};
@@ -337,7 +340,13 @@ index 0000000..08d77c3
 +            instance(&client_id).and_then(|i|host(&i,&host_id).and_then(|h|platform::list(&i,&h)))
 +        };
 +        match result{
-+            Ok(s) if s.live=>{locked.cache.insert(key,s.clone());Ok(s)},
++            Ok(s) if s.live=>{
++                if locked.cache.len() >= 8 && !locked.cache.contains_key(&key) {
++                    if let Some(old) = locked.cache.keys().next().cloned() { locked.cache.remove(&old); }
++                }
++                locked.cache.insert(key,s.clone());
++                Ok(s)
++            },
 +            result=>{
 +                let warning=match &result{Ok(s)=>s.warning.clone(),Err(e)=>Some(e.clone())};
 +                if let Some(old)=locked.cache.get(&key){let mut s=old.clone();s.live=false;s.warning=warning;Ok(s)}
@@ -352,10 +361,14 @@ index 0000000..08d77c3
 +    worker(move||{
 +        let mut locked=state.0.lock().map_err(|_|err("Streaming state unavailable"))?;
 +        if locked.session.is_some(){return Err(err("Existing client session is open"));}
++        let previous = locked.cache.get(&(key.client_id.clone(), key.host_id.clone()))
++            .and_then(|s| s.games.iter().find(|g| !g.hidden && g.id == key.id && g.uuid == key.uuid))
++            .ok_or_else(||err("Refresh the library before playing"))?;
 +        let i=instance(&key.client_id)?;
 +        let h=host(&i,&key.host_id)?;
 +        let s=platform::list(&i,&h)?;
 +        let g=s.games.iter().find(|g|g.id==key.id && g.uuid==key.uuid).ok_or_else(||err("Game is no longer published"))?;
++        if previous.name != g.name {return Err(err("Game changed. Refresh the library before playing"));}
 +        let args=args_for(&i.client.id,&h,g,&s)?;
 +        locked.session=Some(i.client.id.clone());
 +        if let Err(e)=platform::launch(&i,&args,state.clone(),app){locked.session=None;return Err(e);}
@@ -388,6 +401,12 @@ index 0000000..08d77c3
 +        let h=Host{id:"pc".into(),name:"PC".into(),status:"unknown".into(),running_id:None,running_uuid:None};
 +        assert!(args_for("moonlight",&h,&s.games[0],&s).is_err());
 +        assert!(parse_moonlight("unknown").is_err());
++    }
++    #[test] fn ordinary_moonlight_app_uses_name_even_without_direct_flag() {
++        let raw=format!("{CSV_HEADER}\n\"Desktop\",1,false,false,false,false,\"\"\n");
++        let s=parse_moonlight(&raw).unwrap();
++        let h=Host{id:"pc".into(),name:"PC".into(),status:"unknown".into(),running_id:None,running_uuid:None};
++        assert_eq!(args_for("moonlight",&h,&s.games[0],&s).unwrap()[2],"Desktop");
 +    }
 +    #[test] fn no_quit_after_and_exact_identity(){
 +        let raw=format!("{CSV_HEADER}\n\"Game\",42,true,false,false,true,\"\"\n");
@@ -429,7 +448,7 @@ index bd30ce7..4dedad4 100644
              music_exclusive::music_preview_gain,
              guide::guide_native_ready,
 diff --git a/src/App.tsx b/src/App.tsx
-index ca54e86..01b7d55 100644
+index ca54e86..1f7e7f4 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
 @@ -104,6 +104,7 @@ const AMBIENT_AFTER = 60_000;
@@ -448,7 +467,7 @@ index ca54e86..01b7d55 100644
 +    if (!isTauri) return;
 +    let alive = true;
 +    const detect = () => void import("./gameStreamingApi").then(({ streamingClients }) => streamingClients()).then((clients) => {
-+      if (alive) useServiceLinks.setState({ gameStreaming: clients.length > 0 });
++      if (alive && useServiceLinks.getState().gameStreaming !== (clients.length > 0)) useServiceLinks.setState({ gameStreaming: clients.length > 0 });
 +    }).catch(() => {});
 +    detect();
 +    const timer = window.setInterval(detect, 30000);
@@ -466,6 +485,15 @@ index ca54e86..01b7d55 100644
      const noSearch = view === "news" || view === "discord";
      if (!noSearch && !ownSearch && (action === "search" || action === "y")) {
        useStore.setState({ overlay: "search" });
+@@ -1627,7 +1638,7 @@ export function App() {
+       <div className="aster-scene" data-dashboard-preview={sceneFrame !== null || undefined} inert={pageSuspended}
+         aria-hidden={pageSuspended || undefined} style={{ transform: sceneTransform, opacity: sceneFrame?.visible === false ? 0 : undefined }}>
+       <Background mode={bgMode} ambient={ambient} hideArtwork={!ambient && bgMode === "dim" &&
+-        (view === "library" || view === "emulation" || view === "gamepass" || view === "steam" || view === "xboxstore" || !!custom)} />
++        (view === "library" || view === "gameStreaming" || view === "emulation" || view === "gamepass" || view === "steam" || view === "xboxstore" || !!custom)} />
+       <TopBar weather={weather} navigationAvailable={navigationAvailable && !shellGuide} controlCenterShortcut={controlCenterShortcut}
+         navigationOpen={navigationAvailable && navigationOpen} navigationClosing={navigationClosing} selection={selectedSection.current} openNavigation={openNavigation}
+         closeNavigation={closeNavigation} selectSection={selectSection} navigationExit={navigationExit} />
 @@ -1671,6 +1682,7 @@ export function App() {
        <OnDemandView keepAlive warm={warm.has("youtubeMusic")} selected={view === "youtubeMusic"} homeLoader="spotify" loaderActive={viewActive}>
          {(selected, setWaiting) => <YouTubeMusicTab active={viewActive && selected} setHomeWaiting={setWaiting} />}
@@ -552,6 +580,30 @@ index 06192bd..e52baf5 100644
  }));
  
  const revisions: Record<MusicLink, number> = { spotifyWeb: 0, spotifyConnect: 0, spotifyProfile: 0, youtubeMusic: 0 };
+diff --git a/src/streamingNavigation.ts b/src/streamingNavigation.ts
+new file mode 100644
+index 0000000..ea74f4b
+--- /dev/null
++++ b/src/streamingNavigation.ts
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++export function nextTile(index: number, count: number, columns: number, direction: string) {
++  if (!count) return -1;
++  const row = Math.floor(index / columns);
++  if (direction === "up") return row ? index - columns : -1;
++  if (direction === "down") return (row + 1) * columns < count ? Math.min(index + columns, count - 1) : -1;
++  if (direction === "left") return index > 0 ? index - 1 : -1;
++  if (direction === "right") return index + 1 < count ? index + 1 : -1;
++  return -1;
++}
++
++export function gameIdentity(game: { uuid: string | null; id: number; name: string }) {
++  return JSON.stringify(game.uuid ? ["uuid", game.uuid] : ["id", game.id, game.name]);
++}
++
++export function selectedIndex(keys: string[], key: string) {
++  return Math.max(0, keys.indexOf(key));
++}
 diff --git a/src/types.ts b/src/types.ts
 index 46edbdc..2e7591a 100644
 --- a/src/types.ts
@@ -567,201 +619,278 @@ index 46edbdc..2e7591a 100644
  export type CustomTab = { id: string; name: string; hidden?: boolean; match: "all" | "any"; rules: TabRule[] };
 diff --git a/src/views/GameStreamingTab.tsx b/src/views/GameStreamingTab.tsx
 new file mode 100644
-index 0000000..a559ece
+index 0000000..2f5c9ea
 --- /dev/null
 +++ b/src/views/GameStreamingTab.tsx
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,225 @@
 +// Aster, © 2026 LoZazaMastro. GPL-3.0-or-later with the terms in NOTICE.md: keep this line.
-+import { useEffect, useRef, useState } from "react";
++import { useEffect, useMemo, useRef, useState } from "react";
 +import { Layer, useInput } from "../input";
 +import { useHints } from "../components/Hints";
 +import { Img } from "../components/Img";
 +import { TextPrompt } from "../components/TextPrompt";
++import { SectionRibbon } from "../components/SectionRibbon";
++import { AsterLoader } from "../components/AsterLoader";
 +import { t } from "../i18n";
-+import { streamingClients, streamingHosts, streamingRefresh, streamingPlay, streamingSession, type StreamingClient, type StreamingHost, type StreamingGame, type StreamingSnapshot } from "../gameStreamingApi";
++import { streamingClients, streamingHosts, streamingRefresh, streamingPlay, streamingSession,
++  type StreamingClient, type StreamingHost, type StreamingGame, type StreamingSnapshot } from "../gameStreamingApi";
++import { gameIdentity, nextTile, selectedIndex } from "../streamingNavigation";
 +import { useStore } from "../store";
 +import "./game-streaming.css";
 +
 +type Choice = { client: StreamingClient; host: StreamingHost };
-+const choiceKey = (c: Choice) => JSON.stringify([c.client.id,c.host.id]);
-+const describe = (s: string) => ({ on: "Online", playing: "Playing", away: "Unavailable", unpaired: "Not paired", unknown: "Unknown" } as Record<string,string>)[s] ?? "Unknown";
++const choiceKey = (c: Choice) => JSON.stringify([c.client.id, c.host.id]);
++const fold = (s: string) => s.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLocaleLowerCase();
++
 +export function GameStreamingTab({ active }: { active: boolean }) {
-+  const [choices,setChoices] = useState<Choice[]>([]);
-+  const [selected,setSelected] = useState("");
-+  const [snapshot,setSnapshot] = useState<StreamingSnapshot | null>(null);
-+  const [warning,setWarning] = useState("");
-+  const [busy,setBusy] = useState(false);
-+  const [session,setSession] = useState(false);
-+  const [query,setQuery] = useState("");
-+  const [searching,setSearching] = useState(false);
-+  const [focus,setFocus] = useState(0);
-+  const pending = useRef(false);
-+  const alive = useRef(true);
-+  const root = useRef<HTMLElement>(null);
-+  const cache = useRef(new Map<string,StreamingSnapshot>());
-+  const selectedRef = useRef("");
-+  const choicesRef = useRef<Choice[]>([]);
++  const [choices, setChoices] = useState<Choice[]>([]);
++  const [selected, setSelected] = useState("");
++  const [snapshot, setSnapshot] = useState<StreamingSnapshot | null>(null);
++  const [warning, setWarning] = useState("");
++  const [busy, setBusy] = useState(false);
++  const [session, setSession] = useState(false);
++  const [query, setQuery] = useState("");
++  const [searching, setSearching] = useState(false);
++  const [focus, setFocus] = useState("");
++  const [revision, setRevision] = useState(0);
++  const [launching, setLaunching] = useState("");
++  const [launchError, setLaunchError] = useState("");
++  const launchLock = useRef(false);
++  const grid = useRef<HTMLDivElement>(null);
++  const known = useRef<Choice[]>([]);
++  const current = useRef("");
 +  const games = useStore(s => s.games);
 +  const choice = choices.find(c => choiceKey(c) === selected);
-+  const visible = (snapshot?.games ?? []).filter(g => !g.hidden && g.name.toLowerCase().includes(query.toLowerCase())).sort((a,b) => a.name.localeCompare(b.name));
-+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-+  function select(c: Choice) {
-+    const key = choiceKey(c);
-+    selectedRef.current = key;
-+    setSelected(key); setFocus(0);
-+    const old=cache.current.get(key);
-+    setSnapshot(old ? {...old,live:false} : null);
++  const covers = useMemo(() => {
++    const index = new Map<string, string | undefined>();
++    for (const game of games) {
++      if (game.kind === "app" || game.hidden) continue;
++      const key = game.name.toLowerCase();
++      index.set(key, index.has(key) ? undefined : game.art.cover[0]);
++    }
++    return index;
++  }, [games]);
++  const visible = useMemo(() => {
++    const words = fold(query).split(/\s+/).filter(Boolean);
++    return (snapshot?.games ?? []).filter(g => !g.hidden && words.every(w => fold(g.name).includes(w)))
++      .sort((a,b) => a.name.localeCompare(b.name));
++  }, [snapshot, query]);
++  const keys = useMemo(() => visible.map(gameIdentity), [visible]);
++  const index = selectedIndex(keys, focus);
++  useEffect(() => {
++    if (keys.length && !keys.includes(focus)) setFocus(keys[0]);
++  }, [keys, focus]);
++  const refresh = () => { setLaunchError(""); setRevision(n => n + 1); };
++  function select(key: string) {
++    if (launchLock.current || session || key === current.current) return;
++    current.current = key;
++    setSelected(key);
++    setSnapshot(null);
++    setFocus("");
 +    setWarning("");
++    setQuery("");
++    refresh();
 +  }
-+  async function refresh(discover = false) {
-+    if (pending.current) return;
-+    pending.current = true; setBusy(true); setWarning("");
-+    try {
-+      const status=await streamingSession();
-+      if (!alive.current) return;
-+      setSession(status.status === "clientOpen");
-+      if (status.status !== "idle") return;
-+      let chosen=choicesRef.current.find(c => choiceKey(c)===selectedRef.current);
-+      if (discover || !chosen) {
++
++  useEffect(() => {
++    if (!active || launching) return;
++    let cancelled = false;
++    let timer: number | undefined;
++    async function load() {
++      if (cancelled || launchLock.current) return;
++      if (document.hidden || !document.hasFocus()) {
++        timer = window.setTimeout(load, 1500);
++        return;
++      }
++      setBusy(true);
++      let delay = 60000;
++      try {
++        const status = await streamingSession();
++        if (cancelled) return;
++        setSession(status.status === "clientOpen");
++        if (status.status === "clientOpen") { delay = 1500; return; }
 +        const clients = await streamingClients();
 +        const next: Choice[] = [];
-+        const errors: string[] = [];
++        const failed: string[] = [];
 +        for (const client of clients) {
-+          try { for (const host of await streamingHosts(client.id)) next.push({client,host}); }
-+          catch { errors.push(client.name); }
++          if (cancelled) return;
++          try {
++            const hosts = await streamingHosts(client.id);
++            for (const host of hosts) if (host.status !== "unpaired") next.push({ client, host });
++          } catch {
++            failed.push(client.name);
++            next.push(...known.current.filter(c => c.client.id === client.id));
++          }
 +        }
-+        if (!alive.current) return;
-+        if (errors.length) setWarning(t("Could not refresh existing client") + ": " + errors.join(", "));
-+        // Keep the prior choices only for clients whose enumeration failed.
-+        for (const c of choicesRef.current) if (errors.includes(c.client.name)) next.push(c);
-+        choicesRef.current=next; setChoices(next);
-+        chosen=next.find(c => choiceKey(c)===selectedRef.current) ?? next[0];
-+        if (!chosen) { setSnapshot(null); setSelected(""); selectedRef.current=""; return; }
-+        if (choiceKey(chosen)!==selectedRef.current) select(chosen);
++        if (cancelled) return;
++        known.current = next;
++        setChoices(next);
++        setWarning(failed.length ? t("Could not refresh") + " · " + failed.join(", ") : "");
++        const chosen = next.find(c => choiceKey(c) === current.current) ?? next[0];
++        const key = chosen ? choiceKey(chosen) : "";
++        if (key !== current.current) {
++          current.current = key;
++          setSelected(key);
++          setSnapshot(null);
++          setFocus("");
++          setQuery("");
++        }
++        if (!chosen) return;
++        const result = await streamingRefresh(chosen.client.id, chosen.host.id);
++        if (!cancelled && current.current === key) {
++          setSnapshot(result);
++          setFocus(old => {
++            const shown = result.games.filter(g => !g.hidden);
++            return shown.some(g => gameIdentity(g) === old) ? old : "";
++          });
++        }
++      } catch (error) {
++        if (!cancelled) {
++          setWarning(String(error));
++          setSnapshot(old => old && { ...old, live: false });
++        }
++      } finally {
++        if (!cancelled) {
++          setBusy(false);
++          timer = window.setTimeout(load, delay);
++        }
 +      }
-+      const key=choiceKey(chosen);
-+      const result=await streamingRefresh(chosen.client.id,chosen.host.id);
-+      if (!alive.current) return;
-+      cache.current.set(key,result);
-+      if (selectedRef.current===key) setSnapshot(result);
-+    } catch(e) {
-+      if (alive.current) {
-+        setWarning(String(e));
-+        setSnapshot(prev => prev ? {...prev,live:false} : null);
-+      }
-+    } finally { pending.current=false; if (alive.current) setBusy(false); }
-+  }
++    }
++    void load();
++    return () => { cancelled = true; window.clearTimeout(timer); };
++  }, [active, revision, launching]);
++
 +  useEffect(() => {
-+    if (!active) return;
-+    void refresh(true);
-+    const id=window.setInterval(() => {
-+      if (document.hasFocus()) void refresh(true);
-+    }, 60000);
-+    return () => window.clearInterval(id);
-+    // Refresh captures current selection through selectedRef; recreate timer when host choices change.
-+    // eslint-disable-next-line react-hooks/exhaustive-deps
-+  }, [active,selected]);
-+  useEffect(() => {
-+    if (!active || !session) return;
-+    const id=window.setInterval(() => void streamingSession().then(s=>{
-+      if (!alive.current) return;
-+      if (s.status==="idle") {setSession(false); void refresh(true);}
-+    }).catch(()=>{}),1500);
-+    return () => window.clearInterval(id);
-+    // eslint-disable-next-line react-hooks/exhaustive-deps
-+  },[active,session]);
-+  async function play(g: StreamingGame) {
-+    if (pending.current || !choice || !snapshot?.live || !g.direct || session) return;
-+    pending.current=true; setBusy(true);setWarning("");
++    if (!active || searching || !document.hasFocus()) return;
++    const tile = grid.current?.querySelector<HTMLButtonElement>(".is-focused");
++    tile?.scrollIntoView({ block: "nearest", inline: "nearest" });
++  }, [active, index, selected, searching, query]);
++
++  async function play(game: StreamingGame) {
++    if (choice?.host.status === "away" || busy || session || !snapshot?.live || !choice || launchLock.current || current.current !== selected) return;
++    launchLock.current = true;
++    setLaunching(game.name);
++    setLaunchError("");
++    setWarning("");
 +    try {
-+      await streamingPlay(choice.client.id,choice.host.id,g);
-+      if (alive.current) setSession(true);
-+    } catch(e) { if (alive.current) setWarning(String(e)); }
-+    finally {pending.current=false; if (alive.current) setBusy(false);}
++      await streamingPlay(choice.client.id, choice.host.id, game);
++      setSession(true);
++    } catch (error) {
++      setLaunchError(String(error));
++    } finally {
++      launchLock.current = false;
++      setLaunching("");
++    }
 +  }
-+  const count=choices.length+1+visible.length;
-+  const buttons = () => Array.from(root.current?.querySelectorAll<HTMLButtonElement>("[data-stream-action]") ?? []);
-+  function move(index:number) {
-+    const i=Math.max(0,Math.min(index,count-1));setFocus(i);
-+    buttons()[i]?.focus({preventScroll:true});
-+    buttons()[i]?.scrollIntoView({block:"nearest",inline:"nearest"});
-+  }
-+  useInput(a=>{
-+    if (!document.hasFocus() || session) return false;
-+    if (a==="y" || a==="search") {setSearching(true);return;}
-+    if (a==="b" && query) {setQuery("");return;}
-+    if (a==="x") {void refresh(true);return;}
-+    if (a==="a") {buttons()[Math.min(focus,count-1)]?.click();return "silent";}
-+    const offset=choices.length+1;
-+    if (a==="left") {if(focus===0)return "edge";move(focus-1);return;}
-+    if (a==="right") {if(focus>=count-1)return "edge";move(focus+1);return;}
-+    if (a==="down") {if(focus>=count-1)return "edge";move(focus<offset?offset:focus+4);return;}
-+    if (a==="up") {if(focus<offset)return "edge";move(focus-offset<4?0:focus-4);return;}
-+    return false;
-+  },Layer.view,active&&!searching);
-+  useHints([["a","Select"],["x","Refresh"],["y","Search"]],Layer.view,active&&!session&&!searching);
-+  const cover = (game: StreamingGame) => {
-+    const matches=games.filter(g=>g.kind!=="app" && g.name.toLowerCase()===game.name.toLowerCase());
-+    return matches.length===1 ? matches[0].art.cover?.[0] : undefined;
-+  };
-+  return <main ref={root} className="game-streaming-tab">
-+    <header><h1>{t("Streaming")}</h1><p>{t("Games published by your existing streaming PCs")}</p></header>
-+    <div className="game-streaming-hosts">
-+      {choices.map((c,i)=><button type="button" key={choiceKey(c)} data-stream-action className={focus===i?"is-focused":""} aria-pressed={selected===choiceKey(c)} onClick={()=>{if(!pending.current)select(c);}} onFocus={()=>setFocus(i)}>
-+        <strong>{c.host.name}</strong><small>{c.client.name} · {t(describe(c.host.status))}</small>
-+      </button>)}
-+      <button type="button" data-stream-action className={focus===choices.length?"is-focused":""} onFocus={()=>setFocus(choices.length)} onClick={()=>void refresh(true)}>{t("Refresh")}</button>
++  useInput(action => {
++    if (!document.hasFocus() || session || launching) return false;
++    if (action === "y" || action === "search") return setSearching(true);
++    if (action === "b" && query) return setQuery("");
++    if (action === "x") { if (!busy) refresh(); return; }
++    if (action === "lb" || action === "rb") {
++      const target = choices[choices.findIndex(c => choiceKey(c) === selected) + (action === "lb" ? -1 : 1)];
++      if (!target) return "edge";
++      return select(choiceKey(target));
++    }
++    if (action === "a") {
++      if (!visible[index] || !snapshot?.live || busy) return "edge";
++      void play(visible[index]);
++      return "silent";
++    }
++    if (action !== "up" && action !== "down" && action !== "left" && action !== "right") return false;
++    const columns = grid.current ? getComputedStyle(grid.current).gridTemplateColumns.split(" ").length : 1;
++    const next = nextTile(index, visible.length, columns, action);
++    if (next < 0) return "edge";
++    setFocus(keys[next]);
++  }, Layer.view, active && !searching);
++  const playable = choice?.host.status !== "away" && !!snapshot?.live && !!visible.length && !busy && !launching && !session;
++  useHints(playable ? [["a","Stream"],["x","Refresh"],["y","Search"]] : [["x","Refresh"],["y","Search"]],
++    Layer.view, active && !searching && !session && !launching);
++  const empty = query ? t("No matching games") : choice ? t("No games published by this PC") : t("No paired PCs found");
++  const hostState = choice?.host.status === "away" ? t("Unavailable")
++    : choice?.host.status === "playing" ? t("Playing") : snapshot?.live ? t("Online") : "";
++  const status = launching ? t("Opening") + " " + launching : session ? t("Streaming client open")
++    : launchError || warning || (snapshot && !snapshot.live ? t("Cached library") + " · " + t("Refresh to play") : "");
++  return <main className="library game-streaming-tab">
++    {choices.length > 1 && <SectionRibbon active={active && !searching} preserveSpace={false} showAll
++      label={t("PC")} value={selected} items={choices.map(c => ({ id: choiceKey(c), label: c.host.name + " · " + c.client.name }))}
++      onSelect={select} />}
++    <div className="streaming-toolbar">
++      <h1>{choice?.host.name ?? t("Streaming")}</h1>
++      {choice && <span>{choice.client.name}{hostState && " · " + hostState}</span>}
++      {snapshot && <span className="filter-count">{t(visible.length === 1 ? "1 game" : "{n} games", { n: visible.length })}</span>}
++      <div className="streaming-actions">
++        <button type="button" onClick={() => query ? setQuery("") : setSearching(true)}>{query ? query + " ×" : t("Search")}</button>
++        <button type="button" disabled={busy || session || !!launching} onClick={refresh}>{t("Refresh")}</button>
++      </div>
 +    </div>
-+    <div role="status" aria-live="polite">
-+      {busy ? t("Checking existing streaming client…") : session ? t("Client opened. Exit streaming using its own controls.") : warning || snapshot?.warning || (snapshot && !snapshot.live ? t("Cached library — launch unavailable") : !choice ? t("No existing paired PCs detected") : "")}
++    <div className="streaming-status" role="status">
++      {(busy || launching) && !session && <AsterLoader decorative size="1.25rem" delay={200} />}
++      {status || (busy && !snapshot ? t("Loading games…") : "")}
 +    </div>
-+    {query && <p>{t("Search")}: {query}</p>}
-+    <div className="game-streaming-grid">
-+      {visible.map((g,i)=>{
-+        const index=choices.length+1+i;
-+        const art=g.artwork ?? cover(g);
-+        return <button type="button" key={g.uuid??g.id} data-stream-action className={focus===index?"is-focused":""}
-+          aria-disabled={!snapshot?.live||!g.direct||busy||session} onFocus={()=>setFocus(index)} onClick={()=>void play(g)}>
-+          <span className="game-streaming-cover">{art?<Img srcs={[art]} lazy fallback={<span>{g.name.slice(0,1)}</span>} />:<span>{g.name.slice(0,1)}</span>}</span>
-+          <strong>{g.name}</strong><small>{!g.direct?t("Use existing client"):t("Stream")}</small>
++    {!visible.length && !busy && !status && <p className="streaming-empty">{empty}</p>}
++    <div ref={grid} className="grid-scroll game-streaming-grid">
++      {visible.map((game, i) => {
++        const art = covers.get(game.name.toLowerCase());
++        const fallback = <span className="streaming-monogram">{Array.from(game.name)[0]}</span>;
++        return <button type="button" key={keys[i]} tabIndex={index === i ? 0 : -1} title={game.name}
++          className={index === i ? "is-focused" : ""} aria-disabled={!playable}
++          onFocus={() => setFocus(keys[i])} onClick={() => { setFocus(keys[i]); void play(game); }}>
++          <span className="streaming-poster">
++            {game.artwork ? <img src={game.artwork} alt="" loading="lazy" /> : art
++              ? <Img srcs={[art]} cacheLocalCover edge={384} lazy fallback={fallback} /> : fallback}
++          </span>
++          <strong>{game.name}</strong>
 +        </button>;
 +      })}
 +    </div>
-+    {searching && <TextPrompt title={t("Search")} hint={t("Streaming")} initial={query} maxLength={60} onDone={value=>{if(value!==null)setQuery(value.trim());setSearching(false);setFocus(0);}} />}
++    {searching && <TextPrompt title={t("Search")} hint={t("Streaming")} initial={query} maxLength={60}
++      onDone={value => { if (value !== null) { setQuery(value.trim()); setFocus(""); } setSearching(false); }} />}
 +  </main>;
 +}
 diff --git a/src/views/game-streaming.css b/src/views/game-streaming.css
 new file mode 100644
-index 0000000..ca25a52
+index 0000000..4cc3a7e
 --- /dev/null
 +++ b/src/views/game-streaming.css
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,40 @@
 +/* Aster, © 2026 LoZazaMastro. GPL-3.0-or-later with the terms in NOTICE.md: keep this line. */
-+.game-streaming-tab {
-+  box-sizing: border-box;
-+  height: 100%;
-+  overflow-y: auto;
-+  padding: 2rem 3.5rem 5rem;
-+  color: inherit;
++.streaming-toolbar, .streaming-actions, .streaming-status {
++  display: flex; align-items: center; gap: 1rem; color: var(--ui-ink-2);
 +}
-+.game-streaming-tab header h1 { margin: 0 0 .3rem; font-size: 2.2rem; }
-+.game-streaming-tab header p { opacity: .72; margin: 0 0 1.2rem; }
-+.game-streaming-hosts { display: flex; gap: .7rem; overflow-x: auto; padding: .4rem .25rem .9rem; }
-+.game-streaming-tab button {
-+  cursor: pointer; background: rgba(128,128,128,.16); color: inherit;
-+  border: 2px solid transparent; border-radius: .65rem; padding: .65rem;
-+  text-align: left; min-width: 0;
++.streaming-toolbar h1 {
++  font-size: 2rem; line-height: 1.2; font-weight: var(--ui-w-display); letter-spacing: var(--ui-track-display);
++  color: var(--ui-ink-1); margin: 0; max-width: 38%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 +}
-+.game-streaming-tab button.is-focused, .game-streaming-tab button:focus-visible {
-+  border-color: var(--accent, #ffcf12); outline: none;
++.streaming-actions { margin-inline-start: auto; gap: .5rem; }
++.streaming-actions button {
++  padding: .55rem 1rem; border-radius: 2rem; background: rgb(255 255 255 / .09); font-weight: 560;
++  max-width: 14rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 +}
-+.game-streaming-hosts button { flex: 0 0 auto; min-width: 7rem; max-width: 17rem; }
-+.game-streaming-hosts button[aria-pressed="true"] { background: rgba(128,128,128,.35); }
-+.game-streaming-tab strong, .game-streaming-tab small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-+.game-streaming-tab small { opacity: .72; margin-top: .25rem; }
-+.game-streaming-tab [role="status"] { min-height: 1.7rem; opacity: .8; }
-+.game-streaming-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: .85rem; }
-+.game-streaming-grid button[aria-disabled="true"] { opacity: .65; cursor: default; }
-+.game-streaming-cover { display: grid; place-items: center; aspect-ratio: 3/4; overflow: hidden; border-radius: .4rem; margin-bottom: .5rem; background: linear-gradient(145deg,rgba(128,128,128,.2),rgba(128,128,128,.05)); }
-+.game-streaming-cover > span { font-size: 3rem; opacity: .65; }
-+.game-streaming-cover img { width: 100%; height: 100%; object-fit: cover; }
++.streaming-actions button:hover, .streaming-actions button:focus-visible { color: var(--ui-ink-1); background: rgb(255 255 255 / .18); }
++.streaming-actions button:disabled { opacity: .5; }
++.streaming-status { min-height: 1.65rem; font-size: 1rem; gap: .55rem; }
++.streaming-empty { margin: auto; color: var(--ui-ink-2); font-size: 1.65rem; }
++.grid-scroll.game-streaming-grid {
++  display: grid; grid-template-columns: repeat(auto-fill,minmax(min(12rem,100%),1fr));
++  gap: 1.55rem 1.25rem; align-content: start; min-height: 0; padding-block: 1.75rem 9rem;
++  scroll-padding-block: 1.75rem 9rem;
++}
++.game-streaming-grid:empty { display: none; }
++.game-streaming-grid button { min-width: 0; text-align: start; color: var(--ui-ink-2); }
++.streaming-poster {
++  display: grid; place-items: center; aspect-ratio: 2/3; overflow: hidden; border-radius: .7rem;
++  background: linear-gradient(145deg,color-mix(in srgb,var(--accent) 18%,#252731),#171820);
++  box-shadow: 0 .3rem 1rem #0003;
++}
++.streaming-poster img { width: 100%; height: 100%; object-fit: cover; }
++.streaming-monogram { font-size: 4rem; font-weight: var(--ui-w-display); color: #ffffffad; }
++.game-streaming-grid strong { display: block; margin-top: .7rem; font-size: 1.08rem; font-weight: 560; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
++.game-streaming-grid button:is(.is-focused,:hover,:focus-visible) { color: var(--ui-ink-1); }
++.game-streaming-grid button:is(.is-focused,:focus-visible) .streaming-poster {
++  outline: .19rem solid var(--accent); outline-offset: .19rem;
++}
++@media (prefers-reduced-motion: no-preference) {
++  .streaming-poster { transition: transform 150ms ease-out; }
++  .game-streaming-grid button:is(.is-focused,:hover) .streaming-poster { transform: scale(1.025); }
++}
