@@ -1,6 +1,6 @@
-# Aster Game Streaming — implementation preparation
+# Aster Game Streaming — experimental native integration
 
-**Research and protocol fixtures only. Not an enabled Aster feature.** Branch baseline: `ykyritsis/aster-patched@0bc8aa71cc292f561b67ab799340e2cda9881409`; pinned upstream Aster 1.4.0 `f452b5703689ad9f461e12cdbff5f66e0a17eb35`. Researched 2027-01-01.
+**Experimental native patch added on this branch; not a released or Windows-validated feature.** Branch baseline: `ykyritsis/aster-patched@0bc8aa71cc292f561b67ab799340e2cda9881409`; pinned upstream Aster 1.4.0 `f452b5703689ad9f461e12cdbff5f66e0a17eb35`. Researched 2027-01-01.
 
 ## Non-negotiable scope
 
@@ -30,4 +30,4 @@ Run the isolated contracts from repo root with Node 24 (already part of this rep
 node --test game-streaming/contracts.test.mjs
 ```
 
-The tests are **not** live-client or Windows integration tests. Port the validated behaviour into native Rust once implementation starts; Node is not a proposed shipped runtime. The prototype is intentionally not in `patches/` so it cannot change the existing Windows build. No client, server or installer files are included or distributed.
+The tests are **not** live-client or Windows integration tests. Node is not a shipped runtime. The native Rust/React implementation is in `patches/aster-streaming-after-1.4.0.patch` and is applied after the existing patch by the original builder. See [implementation status and validation](validation.md) for what is implemented and what remains. No client, server or installer files are included or distributed.

@@ -1,0 +1,40 @@
+# Native implementation status and validation
+
+Branch: feature/game-streaming-preparation. Experimental only — do not release until the Windows gates below pass.
+
+## Native code now in the patch
+
+- Separate Streaming tab (`gameStreaming`), detected availability, saved tab ordering, host selection across Nightjar and Moonlight, remote-only cover grid, search and manual/visible refresh.
+- Nightjar JSON interface 1 and Moonlight v6.2.0 CSV adapters with strict identity, bounded child output/timeouts, no shell, live revalidation, duplicate-name refusal and no-quit-after.
+- Read-only standard installer path discovery, restricted Nightjar uninstall registration, read-only Moonlight QSettings host candidates. Neither provider is installed/updated, paired or configured by Aster. Third-party clients may independently maintain their existing caches.
+- In-memory last successful library by client and host; stale libraries cannot launch. Nightjar existing cached PNG/JPEG covers under its known art folder, bounded dimensions and byte budgets; fallback to an unambiguous matching local Aster cover or initials. No extra artwork retrieval by Aster.
+- Owned child process observation, client-open status (not a confirmed stream), controller input only in focused Aster view, conservative focus return. Native client owns rendering and controller. No stream termination, remote quit, host admin API, or local game/playtime attribution.
+
+## Remaining work / limitations
+
+- No Rust compiler, frontend dependencies, Windows or actual handheld were available in the implementation workspace. The patch was applied to a clean reconstruction of the relevant pinned upstream files plus the existing patch; it is not a verified Windows build.
+- Discovery assumes normal installed locations and only one instance of each provider. Custom/portable Moonlight profile discovery, multiple same-provider installs and executable product/signature verification remain incomplete. Portable profiles detected in a standard path are not read or changed. Vibelight's Windows build is unverified and is not advertised.
+- Cache is session-memory only; persistent cache, preferred-client settings, client-state API session ownership, artwork for Moonlight, full controller/guide/dock validation and robust backoff remain future work.
+- Sunshine, Apollo, Vibepollo and Rubylight are compatibility candidates through already paired clients, not separately detected host software. Actual pairs must be tested. Only host-published apps are visible.
+- Moonlight QSettings path/array and foreground behaviour are inferred from source and need Windows testing. A client handing off to another process may end the tracked child; do not interpret this as a successful or ended remote stream.
+- Native Rust tests included in the patch are unexecuted in this environment.
+
+## Checks actually run
+
+- Existing Node protocol reference tests: 19/19 passed.
+- Native patch `git diff --check` and `git apply --check`/apply against reconstructed patched baseline: passed.
+- Node syntax check of typed API wrapper: passed (not a full TypeScript build).
+
+## Windows local acceptance
+
+Use the repo's existing local build workflow on this experimental branch; do not install anything for streaming. Test with already installed clients and already paired host PCs only.
+
+1. Clean apply of both patches to pinned upstream. Run `npm run build` and `cargo test --manifest-path src-tauri/Cargo.toml game_streaming` in the patched upstream checkout, then build Windows x64 by the normal local script.
+2. No client installed: no Streaming tab; Stremio intact; normal library/integrations unchanged.
+3. Nightjar 8.3.1: one or more existing paired hosts, games, hide flags, covers, a refused/older CLI, unavailable host, malformed output; direct play and exit via native controls.
+4. Moonlight 6.2.0: confirm actual registry array keys and host UUIDs, list, case-insensitive duplicate names including hidden apps, direct play, native conflict confirmation and exit.
+5. Multiple paired PCs and both clients: switch hosts/client without merging by name, refresh without overwriting a different host's catalogue, stale results not launchable.
+6. On each existing Sunshine/Apollo/Vibepollo/Rubylight pairing available: play/resume, native cancel, network loss, existing running game, no automatic remote quit.
+7. On ROG Ally, docked and undocked: navigate every action using controller; exit stream and restore Aster only when safe; switch to unrelated app during session and check Aster does not steal focus; Armoury Crate must remain unaffected.
+8. Compare registry/config/install folders before and after: no direct Aster writes; distinguish client-managed runtime housekeeping.
+9. Confirm normal launcher integrations, local game tracking, tab management and Stremio work as before. No published release until these checks pass.

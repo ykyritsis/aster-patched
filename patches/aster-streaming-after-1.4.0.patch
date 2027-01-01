@@ -1,0 +1,767 @@
+diff --git a/src-tauri/src/game_streaming.rs b/src-tauri/src/game_streaming.rs
+new file mode 100644
+index 0000000..08d77c3
+--- /dev/null
++++ b/src-tauri/src/game_streaming.rs
+@@ -0,0 +1,392 @@
++// Aster, © 2026 LoZazaMastro. GPL-3.0-or-later with the terms in NOTICE.md: keep this line.
++// Existing-client integration. No installer, pairing, host API, config writes or shell.
++use serde::{Deserialize, Serialize};
++use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{Arc, Mutex}};
++use tauri::{AppHandle, State};
++
++type Reply<T> = Result<T, String>;
++#[derive(Clone, Debug, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Client { id: String, name: String }
++#[derive(Clone)]
++struct Instance { client: Client, exe: PathBuf }
++#[derive(Clone, Debug, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Host { id: String, name: String, status: String, running_id: Option<u32>, running_uuid: Option<String> }
++#[derive(Clone, Debug, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Game { id: u32, uuid: Option<String>, name: String, hidden: bool, direct: bool, artwork: Option<String> }
++#[derive(Clone, Debug, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Snapshot { games: Vec<Game>, live: bool, warning: Option<String> }
++#[derive(Clone, Debug, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct GameKey { client_id: String, host_id: String, id: u32, uuid: Option<String> }
++#[derive(Clone, Debug, Serialize)]
++pub struct Session { status: String }
++#[derive(Default)]
++struct Inner { cache: HashMap<(String,String), Snapshot>, session: Option<String> }
++#[derive(Default, Clone)]
++pub struct StreamingState(Arc<Mutex<Inner>>);
++
++fn err(s: &str) -> String { s.to_owned() }
++fn safe(s: &str) -> bool {
++    !s.is_empty() && s.trim() == s && s.len() <= 512 && !s.starts_with('-') && !s.chars().any(char::is_control)
++}
++fn field(v: &serde_json::Value, name: &str) -> Reply<String> {
++    v.get(name).and_then(|x| x.as_str()).filter(|s| safe(s)).map(str::to_owned).ok_or_else(|| err("Unsupported client response"))
++}
++fn envelope(raw: &str) -> Reply<serde_json::Value> {
++    let data: serde_json::Value = serde_json::from_str(raw).map_err(|_| err("Invalid Nightjar response"))?;
++    if data["interface"].as_u64() != Some(1) || data["ok"].as_bool() != Some(true) {
++        return Err(err("Nightjar interface unavailable or request refused"));
++    }
++    Ok(data)
++}
++fn parse_hosts(raw: &str) -> Reply<Vec<Host>> {
++    let data = envelope(raw)?;
++    let mut seen = HashSet::new();
++    let rows=data["hosts"].as_array().ok_or_else(||err("Missing host list"))?;
++    if rows.len()>256 {return Err(err("Too many hosts"));}
++    rows.iter().map(|h| {
++        let id = field(h,"id")?;
++        if !seen.insert(id.clone()) { return Err(err("Duplicate host")); }
++        let status = match h["state"].as_str() {
++            Some("on") => "on", Some("playing") => "playing", Some("away") => "away", Some("unpaired") => "unpaired", _ => "unknown"
++        };
++        Ok(Host { id, name: field(h,"name")?, status: status.into(),
++            running_id: h["running"]["id"].as_u64().and_then(|n| u32::try_from(n).ok()),
++            running_uuid: h["running"]["uuid"].as_str().filter(|s|safe(s)).map(str::to_owned) })
++    }).collect()
++}
++fn parse_nightjar(raw: &str, host: &str) -> Reply<Snapshot> {
++    let data = envelope(raw)?;
++    if data["host"].as_str() != Some(host) { return Err(err("Host mismatch")); }
++    let live = data["live"].as_bool().ok_or_else(||err("Missing freshness"))?;
++    let rows = data["games"].as_array().ok_or_else(||err("Missing games"))?;
++    if rows.len()>10000 { return Err(err("Too many games")); }
++    let mut ids = HashSet::new();
++    let mut uuids = HashSet::new();
++    let games = rows.iter().map(|g| {
++        let id = g["id"].as_u64().and_then(|n|u32::try_from(n).ok()).ok_or_else(||err("Invalid game ID"))?;
++        let uuid = match g.get("uuid") {
++            None | Some(serde_json::Value::Null) => None,
++            Some(v) if v.as_str()==Some("") => None,
++            Some(v) => Some(v.as_str().filter(|s|safe(s)).ok_or_else(||err("Invalid game UUID"))?.to_owned()),
++        };
++        if id==0 {return Err(err("Invalid game ID"));}
++        if !ids.insert(id) || uuid.as_ref().is_some_and(|s|!uuids.insert(s.clone())) { return Err(err("Duplicate game identity")); }
++        Ok(Game { id, uuid, name: field(g,"name")?, hidden: g["hidden"].as_bool().ok_or_else(||err("Missing visibility"))?, direct:true, artwork:None })
++    }).collect::<Reply<Vec<_>>>()?;
++    Ok(Snapshot { games, live, warning: if live {None} else {Some(err("Client cached library"))} })
++}
++const CSV_HEADER: &str = "Name, ID, HDR Support, App Collection Game, Hidden, Direct Launch, Boxart URL";
++fn parse_moonlight(raw: &str) -> Reply<Snapshot> {
++    let mut lines = raw.lines();
++    if lines.next() != Some(CSV_HEADER) { return Err(err("Unsupported Moonlight CSV")); }
++    let mut ids = HashSet::new();
++    let mut games = Vec::new();
++    for line in lines {
++        if games.len() >= 10000 { return Err(err("Too many games")); }
++        let (name,rest) = line.strip_prefix('"').and_then(|s|s.split_once("\",")).ok_or_else(||err("Invalid CSV title"))?;
++        if !safe(name) || name.contains('"') { return Err(err("Invalid CSV title")); }
++        let mut cols = rest.splitn(6, ',');
++        let id = cols.next().and_then(|s|s.parse::<u32>().ok()).ok_or_else(||err("Invalid CSV ID"))?;
++        let mut flag = || match cols.next() { Some("true")=>Ok(true),Some("false")=>Ok(false),_=>Err(err("Invalid CSV flag")) };
++        let _hdr=flag()?; let _collection=flag()?; let hidden=flag()?; let direct=flag()?;
++        let art=cols.next().and_then(|s|s.strip_prefix('"')).and_then(|s|s.strip_suffix('"')).ok_or_else(||err("Invalid CSV artwork"))?;
++        if art.contains('"') || id==0 || !ids.insert(id) { return Err(err("Invalid CSV identity or artwork")); }
++        games.push(Game { id, uuid:None, name:name.into(), hidden, direct, artwork:None });
++    }
++    Ok(Snapshot { games, live:true, warning:None })
++}
++fn args_for(client: &str, host: &Host, game: &Game, snapshot: &Snapshot) -> Reply<Vec<String>> {
++    if !snapshot.live || game.hidden || !game.direct || !safe(&host.id) || matches!(host.status.as_str(),"away"|"unpaired") {
++        return Err(err("Game is not currently available"));
++    }
++    if client=="nightjar" && host.status=="playing" &&
++        !(host.running_uuid.as_ref().zip(game.uuid.as_ref()).is_some_and(|(a,b)|a==b) ||
++          (host.running_uuid.is_none() && host.running_id==Some(game.id))) {
++        return Err(err("Another game is running on this PC"));
++    }
++    if client=="nightjar" && !matches!(host.status.as_str(),"on"|"playing") { return Err(err("Host state is not confirmed")); }
++    let token = if client=="nightjar" { game.uuid.as_ref().unwrap_or(&game.name) } else { &game.name };
++    if !safe(token) { return Err(err("Unsafe launch argument")); }
++    if (client!="nightjar" || game.uuid.is_none()) &&
++        snapshot.games.iter().filter(|g|g.name.to_lowercase()==game.name.to_lowercase()).count()!=1 {
++        return Err(err("Ambiguous app name; open it in the existing client"));
++    }
++    Ok(if client=="nightjar" {
++        vec!["--host".into(), host.id.clone(), "--app".into(), token.clone(), "--quit-on-exit".into(), "--no-quit-after".into()]
++    } else { vec!["stream".into(),host.id.clone(),token.clone(),"--no-quit-after".into()] })
++}
++
++#[cfg(windows)]
++mod platform {
++    use super::*;
++    use std::{io::Read, os::windows::{fs::MetadataExt, process::CommandExt}, process::{Command, Stdio}, time::{Duration,Instant}};
++    use winreg::{enums::*, RegKey};
++    const MAX: usize = 4*1024*1024;
++    fn existing(path: PathBuf, expected: &str) -> Option<PathBuf> {
++        let info = std::fs::symlink_metadata(&path).ok()?;
++        if !info.is_file() || info.file_attributes() & 0x400 != 0 { return None; }
++        let parent = path.parent()?;
++        // Reject redirected directories as well as redirected binaries.
++        for p in parent.ancestors() {
++            if std::fs::symlink_metadata(p).ok()?.file_attributes() & 0x400 != 0 { return None; }
++        }
++        let canonical = path.canonicalize().ok()?;
++        if !canonical.file_name()?.to_str()?.eq_ignore_ascii_case(expected) { return None; }
++        // Only local drive paths, never UNC/network paths.
++        let s=canonical.to_str()?;
++        let s=s.strip_prefix(r"\\?\").unwrap_or(s);
++        if s.as_bytes().get(1)!=Some(&b':') { return None; }
++        Some(canonical)
++    }
++    pub(super) fn detect() -> Vec<Instance> {
++        let mut result=Vec::new();
++        let local=std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
++        let pf=std::env::var_os("ProgramFiles").map(PathBuf::from);
++        let pf86=std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
++        let mut candidates: Vec<(&str,&str,&str,PathBuf)>=Vec::new();
++        if let Some(p)=local { candidates.push(("nightjar","Nightjar","nightjar.exe",p.join("Programs/Nightjar/nightjar.exe"))); }
++        for p in [pf,pf86].into_iter().flatten() {
++            candidates.push(("moonlight","Moonlight","Moonlight.exe",p.join("Moonlight Game Streaming/Moonlight.exe")));
++            candidates.push(("moonlight","Moonlight","Moonlight.exe",p.join("Moonlight/Moonlight.exe")));
++        }
++        // Known Inno registration only; never execute uninstall/protocol command text.
++        if let Ok(k)=RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6A3C8F12-5E7B-4D2A-9C41-7B0E8D3F2A65}_is1") {
++            if let Ok(dir)=k.get_value::<String,_>("InstallLocation") {
++                // Limit registry locations to existing local, absolute paths.
++                let p=PathBuf::from(dir);
++                if p.is_absolute() && ["LOCALAPPDATA","ProgramFiles","ProgramFiles(x86)"].iter().filter_map(|v|std::env::var_os(v)).any(|v|p.starts_with(PathBuf::from(v))) {
++                    candidates.push(("nightjar","Nightjar","nightjar.exe",p.join("nightjar.exe")));
++                }
++            }
++        }
++        for (id,name,exe,p) in candidates {
++            if let Some(path)=existing(p,exe) {
++                if !result.iter().any(|i:&Instance|i.client.id==id) {
++                    result.push(Instance {client:Client{id:id.into(),name:name.into()},exe:path});
++                }
++            }
++        }
++        result
++    }
++    fn command(i:&Instance)->Reply<Command> {
++        let expected=if i.client.id=="nightjar" {"nightjar.exe"} else {"Moonlight.exe"};
++        let path=existing(i.exe.clone(),expected).ok_or_else(||err("Existing client is no longer available"))?;
++        let mut cmd=Command::new(&path);
++        cmd.current_dir(path.parent().ok_or_else(||err("Invalid client path"))?);
++        Ok(cmd)
++    }
++    fn query(i:&Instance, args:&[&str], seconds:u64)->Reply<String> {
++        let mut child=command(i)?.args(args).creation_flags(0x08000000)
++            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|err("Could not query existing client"))?;
++        let pipe=child.stdout.take().ok_or_else(||err("Missing client output"))?;
++        let (tx,rx)=std::sync::mpsc::channel();
++        std::thread::spawn(move || {
++            let mut bytes=Vec::new();
++            let result=pipe.take((MAX+1) as u64).read_to_end(&mut bytes);
++            let _=tx.send(result.map(|_|bytes));
++        });
++        let deadline=Instant::now()+Duration::from_secs(seconds);
++        loop {
++            match child.try_wait() {
++                Ok(Some(status)) => {
++                    if !status.success() {return Err(err("Client query refused or unsupported"));}
++                    let bytes=rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_|err("Client output timed out"))?.map_err(|_|err("Could not read client output"))?;
++                    if bytes.len()>MAX {return Err(err("Client output too large"));}
++                    return String::from_utf8(bytes).map_err(|_|err("Invalid client output"));
++                }
++                Ok(None) if Instant::now()<deadline => std::thread::sleep(Duration::from_millis(50)),
++                _ => { let _=child.kill();let _=child.wait();return Err(err("Client query timed out")); }
++            }
++        }
++    }
++    fn qsettings_hosts(i:&Instance)->Reply<Vec<Host>> {
++        if i.exe.parent().is_some_and(|p|p.join("portable.dat").exists()) {
++            return Err(err("Portable Moonlight profile not verified; use its existing UI"));
++        }
++        let root=RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Moonlight Game Streaming Project\Moonlight").map_err(|_|err("No existing Moonlight profile found"))?;
++        let array=["hostsbackup","hosts"].into_iter().find_map(|name|{
++            let k=root.open_subkey(name).ok()?;
++            let size=k.get_value::<u32,_>("size").ok()?;
++            (size>0 && size<=256).then_some((k,size))
++        });
++        let Some((key,size))=array else {return Ok(Vec::new())};
++        let mut seen=HashSet::new();
++        (1..=size).map(|index|{
++            let row=key.open_subkey(index.to_string()).map_err(|_|err("Invalid Moonlight host record"))?;
++            let id:String=row.get_value("uuid").map_err(|_|err("Missing Moonlight host ID"))?;
++            let name:String=row.get_value("hostname").map_err(|_|err("Missing Moonlight host name"))?;
++            if !safe(&id)||!safe(&name)||!seen.insert(id.clone()) {return Err(err("Invalid Moonlight host identity"));}
++            Ok(Host{id,name,status:"unknown".into(),running_id:None,running_uuid:None})
++        }).collect()
++    }
++    pub(super) fn hosts(i:&Instance)->Reply<Vec<Host>> {
++        if i.client.id=="nightjar" {parse_hosts(&query(i,&["json","hosts"],12)?)} else {qsettings_hosts(i)}
++    }
++    fn nightjar_art(raw: &str, snapshot: &mut Snapshot) {
++        use base64::Engine;
++        let Some(root) = std::env::var_os("APPDATA").map(PathBuf::from).map(|p|p.join("Nightjar/config/art")) else {return};
++        let Ok(root)=root.canonicalize() else {return};
++        let Ok(data)=envelope(raw) else {return};
++        let Some(rows)=data["games"].as_array() else {return};
++        let mut budget=1024*1024usize;
++        for (game,row) in snapshot.games.iter_mut().zip(rows) {
++            if game.hidden || budget==0 {continue;}
++            let Some(path)=row["cover"].as_str().map(PathBuf::from) else {continue};
++            if !path.is_absolute() {continue;}
++            let Ok(meta)=std::fs::symlink_metadata(&path) else {continue};
++            if !meta.is_file() || meta.file_attributes() & 0x400 != 0 || meta.len()>256*1024 {continue;}
++            let Ok(path)=path.canonicalize() else {continue};
++            if !path.starts_with(&root) {continue;}
++            // Do not follow nested symlinks/reparse points.
++            if path.ancestors().take_while(|p|*p!=root.as_path()).any(|p|std::fs::symlink_metadata(p).map_or(true,|m|m.file_attributes() & 0x400 != 0)) {continue;}
++            let Ok(file)=std::fs::File::open(path) else {continue};
++            let mut bytes=Vec::new();
++            if file.take(256*1024+1).read_to_end(&mut bytes).is_err() || bytes.len()>256*1024 || bytes.len()>budget {continue;}
++            let Ok(format)=image::guess_format(&bytes) else {continue};
++            let mime=match format {image::ImageFormat::Png=>"image/png",image::ImageFormat::Jpeg=>"image/jpeg",_=>continue};
++            let Ok((w,h))=image::ImageReader::with_format(std::io::Cursor::new(&bytes),format).into_dimensions() else {continue};
++            if w==0 || h==0 || w>2048 || h>2048 {continue;}
++            budget-=bytes.len();
++            game.artwork=Some(format!("data:{};base64,{}",mime,base64::engine::general_purpose::STANDARD.encode(bytes)));
++        }
++    }
++    pub(super) fn list(i:&Instance,h:&Host)->Reply<Snapshot> {
++        if !safe(&h.id) || h.status=="unpaired" {return Err(err("No paired host"));}
++        if i.client.id=="nightjar" {let raw=query(i,&["json","games",&h.id],25)?;let mut s=parse_nightjar(&raw,&h.id)?;nightjar_art(&raw,&mut s);Ok(s)}
++        else {parse_moonlight(&query(i,&["list",&h.id,"--csv"],30)?)}
++    }
++    fn foreground()->(u32,bool) {
++        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow,GetWindowThreadProcessId,GetShellWindow};
++        unsafe {
++            let w=GetForegroundWindow();
++            let mut pid=0;
++            if !w.is_null(){GetWindowThreadProcessId(w,&mut pid);}
++            (pid,w.is_null()||w==GetShellWindow())
++        }
++    }
++    pub(super) fn launch(i:&Instance,args:&[String],state:StreamingState,app:AppHandle)->Reply<()> {
++        let mut child=command(i)?.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|_|err("Could not open existing client"))?;
++        let pid=child.id();
++        std::thread::spawn(move || {
++            let mut owned=false;
++            loop {
++                match child.try_wait() {
++                    Ok(None)=>{},
++                    Ok(Some(_))=>break,
++                    Err(_)=>{owned=false;break;},
++                }
++                let (front,shell)=foreground();
++                if front==pid {owned=true;} else if !shell && front!=std::process::id() {owned=false;}
++                std::thread::sleep(Duration::from_millis(200));
++            }
++            let (front,shell)=foreground();
++            if owned && (shell || front==std::process::id() || front==pid) { crate::launcher::to_front(&app); }
++            if let Ok(mut locked)=state.0.lock(){locked.session=None;}
++        });
++        Ok(())
++    }
++}
++#[cfg(not(windows))]
++mod platform {
++    use super::*;
++    pub(super) fn detect()->Vec<Instance>{Vec::new()}
++    pub(super) fn hosts(_: &Instance)->Reply<Vec<Host>>{Err(err("Unsupported platform"))}
++    pub(super) fn list(_: &Instance,_:&Host)->Reply<Snapshot>{Err(err("Unsupported platform"))}
++    pub(super) fn launch(_: &Instance,_:&[String],_:StreamingState,_:AppHandle)->Reply<()>{Err(err("Unsupported platform"))}
++}
++fn instance(id:&str)->Reply<Instance> {
++    platform::detect().into_iter().find(|i|i.client.id==id).ok_or_else(||err("Existing client not detected"))
++}
++fn host(i:&Instance,id:&str)->Reply<Host>{
++    platform::hosts(i)?.into_iter().find(|h|h.id==id).ok_or_else(||err("Host is no longer in the existing client"))
++}
++async fn worker<T:Send+'static>(f:impl FnOnce()->Reply<T>+Send+'static)->Reply<T>{
++    tauri::async_runtime::spawn_blocking(f).await.map_err(|_|err("Streaming worker unavailable"))?
++}
++#[tauri::command]
++pub async fn game_streaming_clients()->Reply<Vec<Client>> {
++    worker(||Ok(platform::detect().into_iter().map(|i|i.client).collect())).await
++}
++#[tauri::command]
++pub async fn game_streaming_hosts(state:State<'_,StreamingState>,client_id:String)->Reply<Vec<Host>>{
++    let state=state.inner().clone();
++    worker(move||{
++        let locked=state.0.lock().map_err(|_|err("Streaming state unavailable"))?;
++        if locked.session.is_some(){return Err(err("Existing client session is open"));}
++        platform::hosts(&instance(&client_id)?)
++    }).await
++}
++#[tauri::command]
++pub async fn game_streaming_refresh(state:State<'_,StreamingState>,client_id:String,host_id:String)->Reply<Snapshot>{
++    let state=state.inner().clone();
++    worker(move||{
++        let mut locked=state.0.lock().map_err(|_|err("Streaming state unavailable"))?;
++        let key=(client_id.clone(),host_id.clone());
++        let result=if locked.session.is_some(){Err(err("Existing client session is open"))}else{
++            instance(&client_id).and_then(|i|host(&i,&host_id).and_then(|h|platform::list(&i,&h)))
++        };
++        match result{
++            Ok(s) if s.live=>{locked.cache.insert(key,s.clone());Ok(s)},
++            result=>{
++                let warning=match &result{Ok(s)=>s.warning.clone(),Err(e)=>Some(e.clone())};
++                if let Some(old)=locked.cache.get(&key){let mut s=old.clone();s.live=false;s.warning=warning;Ok(s)}
++                else {result}
++            }
++        }
++    }).await
++}
++#[tauri::command]
++pub async fn game_streaming_play(app:AppHandle,state:State<'_,StreamingState>,key:GameKey)->Reply<()>{
++    let state=state.inner().clone();
++    worker(move||{
++        let mut locked=state.0.lock().map_err(|_|err("Streaming state unavailable"))?;
++        if locked.session.is_some(){return Err(err("Existing client session is open"));}
++        let i=instance(&key.client_id)?;
++        let h=host(&i,&key.host_id)?;
++        let s=platform::list(&i,&h)?;
++        let g=s.games.iter().find(|g|g.id==key.id && g.uuid==key.uuid).ok_or_else(||err("Game is no longer published"))?;
++        let args=args_for(&i.client.id,&h,g,&s)?;
++        locked.session=Some(i.client.id.clone());
++        if let Err(e)=platform::launch(&i,&args,state.clone(),app){locked.session=None;return Err(e);}
++        Ok(())
++    }).await
++}
++#[tauri::command]
++pub async fn game_streaming_session(state:State<'_,StreamingState>)->Reply<Session>{
++    let state=state.inner().clone();
++    worker(move||{
++        let active=state.0.lock().map_err(|_|err("Streaming state unavailable"))?.session.is_some();
++        Ok(Session{status:if active{"clientOpen"}else{"idle"}.into()})
++    }).await
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test] fn nightjar_interface_and_cache(){
++        assert!(envelope(r#"{"interface":2,"ok":true}"#).is_err());
++        let raw=r#"{"interface":1,"ok":true,"host":"pc","live":false,"games":[{"id":1,"name":"Game","hidden":false}]}"#;
++        let s=parse_nightjar(raw,"pc").unwrap();
++        let h=Host{id:"pc".into(),name:"PC".into(),status:"on".into(),running_id:None,running_uuid:None};
++        assert!(args_for("nightjar",&h,&s.games[0],&s).is_err());
++        assert!(parse_nightjar(raw,"other").is_err());
++    }
++    #[test] fn moonlight_csv_and_ambiguity(){
++        let raw=format!("{CSV_HEADER}\n\"Game, Deluxe\",42,true,false,false,true,\"file:///cover.png\"\n\"GAME, DELUXE\",43,true,false,true,true,\"\"\n");
++        let s=parse_moonlight(&raw).unwrap();
++        let h=Host{id:"pc".into(),name:"PC".into(),status:"unknown".into(),running_id:None,running_uuid:None};
++        assert!(args_for("moonlight",&h,&s.games[0],&s).is_err());
++        assert!(parse_moonlight("unknown").is_err());
++    }
++    #[test] fn no_quit_after_and_exact_identity(){
++        let raw=format!("{CSV_HEADER}\n\"Game\",42,true,false,false,true,\"\"\n");
++        let s=parse_moonlight(&raw).unwrap();
++        let h=Host{id:"pc".into(),name:"PC".into(),status:"unknown".into(),running_id:None,running_uuid:None};
++        assert_eq!(args_for("moonlight",&h,&s.games[0],&s).unwrap(),vec!["stream","pc","Game","--no-quit-after"]);
++    }
++}
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index bd30ce7..4dedad4 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -103,6 +103,7 @@ mod external_keyboard;
+ mod aster_services;
+ mod music_portraits;
+ mod apps;
++mod game_streaming;
+ mod art;
+ mod art_match;
+ mod art_preview;
+@@ -4162,6 +4163,7 @@ pub fn run() {
+             }
+             app.manage(youtube_music::YouTubeMusic::new(app.handle().clone(), state.dir()));
+             app.manage(state);
++            app.manage(game_streaming::StreamingState::default());
+             store::write_cache_in_background(app.handle());
+             #[cfg(windows)]
+             display_modes::apply_destination(app.handle(), true);
+@@ -4255,6 +4257,11 @@ pub fn run() {
+             Ok(())
+         })
+         .invoke_handler(named_commands(tauri::generate_handler![
++            game_streaming::game_streaming_clients,
++            game_streaming::game_streaming_hosts,
++            game_streaming::game_streaming_refresh,
++            game_streaming::game_streaming_play,
++            game_streaming::game_streaming_session,
+             music_exclusive::music_local_started,
+             music_exclusive::music_preview_gain,
+             guide::guide_native_ready,
+diff --git a/src/App.tsx b/src/App.tsx
+index ca54e86..01b7d55 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -104,6 +104,7 @@ const AMBIENT_AFTER = 60_000;
+ const LocalMusicTab = lazy(() => import("./views/LocalMusicBigPicture").then((module) => ({ default: memo(module.LocalMusicBigPicture) })));
+ const SpotifyTab = lazy(() => import("./views/MediaTab").then((module) => ({ default: memo(module.SpotifyTab) })));
+ const YouTubeMusicTab = lazy(() => import("./views/YouTubeMusicTab").then((module) => ({ default: memo(module.YouTubeMusicTab) })));
++const GameStreamingTab = lazy(() => import("./views/GameStreamingTab").then((module) => ({ default: memo(module.GameStreamingTab) })));
+ const StreamingTab = lazy(() => import("./views/StreamingTab").then((module) => ({ default: memo(module.StreamingTab) })));
+ const TonightTab = lazy(() => import("./views/Tonight").then((module) => ({ default: module.Tonight })));
+ const DiscordTab = lazy(() => import("./views/DiscordTab").then((module) => ({ default: module.DiscordTab })));
+@@ -1036,6 +1037,16 @@ export function App() {
+   const sources = useStore((s) => s.settings?.sources);
+   const accounts = useStore((s) => s.accounts);
+   const links = useServiceLinks();
++  useEffect(() => {
++    if (!isTauri) return;
++    let alive = true;
++    const detect = () => void import("./gameStreamingApi").then(({ streamingClients }) => streamingClients()).then((clients) => {
++      if (alive) useServiceLinks.setState({ gameStreaming: clients.length > 0 });
++    }).catch(() => {});
++    detect();
++    const timer = window.setInterval(detect, 30000);
++    return () => { alive = false; window.clearInterval(timer); };
++  }, []);
+   const accent = useInterfaceAccent();
+   const custom = prefs?.tabs?.find((tab) => view === `custom:${tab.id}`);
+   const gameRunning = useStore((s) => gamesRunning(s).length > 0);
+@@ -1599,7 +1610,7 @@ export function App() {
+   useInput((action) => {
+     // Y opens the global search only where it has nothing of its own to search: Settings searches its
+     // settings, Apps its apps, the media tabs their catalogues; News and Discord have no search.
+-    const ownSearch = ["streaming", "music", "spotify", "youtubeMusic", "settings", "apps"].includes(view);
++    const ownSearch = ["gameStreaming", "streaming", "music", "spotify", "youtubeMusic", "settings", "apps"].includes(view);
+     const noSearch = view === "news" || view === "discord";
+     if (!noSearch && !ownSearch && (action === "search" || action === "y")) {
+       useStore.setState({ overlay: "search" });
+@@ -1671,6 +1682,7 @@ export function App() {
+       <OnDemandView keepAlive warm={warm.has("youtubeMusic")} selected={view === "youtubeMusic"} homeLoader="spotify" loaderActive={viewActive}>
+         {(selected, setWaiting) => <YouTubeMusicTab active={viewActive && selected} setHomeWaiting={setWaiting} />}
+       </OnDemandView>
++      <OnDemandView keepAlive selected={view === "gameStreaming"}>{(selected) => <GameStreamingTab active={viewActive && selected} />}</OnDemandView>
+       <OnDemandView keepAlive warm={warm.has("streaming")} selected={view === "streaming"} homeLoader="default" loaderActive={viewActive}>
+         {(selected, setWaiting) => <StreamingTab active={viewActive && selected} setHomeWaiting={setWaiting} />}
+       </OnDemandView>
+diff --git a/src/aster.ts b/src/aster.ts
+index 8968a2d..09788ee 100644
+--- a/src/aster.ts
++++ b/src/aster.ts
+@@ -15,6 +15,7 @@ export const BUILTIN_TABS: { id: BuiltinTab; label: string; icon: string; option
+   // What to play this evening: a few installed games, each proposed for its own reason.
+   { id: "tonight", label: "For you", icon: "clock" },
+   { id: "library", label: "Library", icon: "library" },
++  { id: "gameStreaming", label: "Streaming", icon: "gameStreaming" },
+   // Shown once a console game is in the library: every game, the favourites and one collection per console.
+   { id: "emulation", label: "Emulation", icon: "arcade" },
+   { id: "apps", label: "Apps", icon: "apps" },
+@@ -52,6 +53,7 @@ export function tabOptions(settings: Settings | null, accounts: AccountsStatus |
+     gamepass: xbox,
+     xboxstore: xbox,
+     music: musicFolders(prefs).some((folder) => folder.path.trim().length > 0),
++    gameStreaming: links.gameStreaming === true,
+     streaming: links.stremio || links.cinemaOffline,
+     spotify: links.spotifyWeb || links.spotifyProfile || links.spotifyConnect,
+     youtubeMusic: links.youtubeMusic,
+@@ -82,6 +84,10 @@ export function tabOptions(settings: Settings | null, accounts: AccountsStatus |
+     const [emulation] = tabs.splice(tabs.findIndex((tab) => tab.id === "emulation"), 1);
+     tabs.splice(tabs.findIndex((tab) => tab.id === "library") + 1, 0, emulation);
+   }
++  if (order.has("library") && !order.has("gameStreaming")) {
++    const [streaming] = tabs.splice(tabs.findIndex((tab) => tab.id === "gameStreaming"), 1);
++    tabs.splice(tabs.findIndex((tab) => tab.id === "library") + 1, 0, streaming);
++  }
+   return tabs;
+ }
+ 
+diff --git a/src/components/AsterIcon.tsx b/src/components/AsterIcon.tsx
+index 3b2f545..bcbb072 100644
+--- a/src/components/AsterIcon.tsx
++++ b/src/components/AsterIcon.tsx
+@@ -7,6 +7,7 @@ const paths: Record<string, string> = {
+   pause: "M7 4h3v16H7zM15 4h3v16h-3z",
+   mark: "M12 2l1.9 7.3L21 6l-4.8 6 4.8 6-7.1-3.3L12 22l-1.9-7.3L3 18l4.8-6L3 6l7.1 3.3L12 2Z",
+   home: "M3 11l9-7 9 7v9h-6v-6H9v6H3Z",
++  gameStreaming: "M3 4h18v12H3zM8 20h8M12 16v4M8 10h4M10 8v4M16 9h.01M18 11h.01",
+   library: "M4 4h3v16H4zM10 4h3v16h-3zM16 5l3-1 4 15-3 1z",
+   apps: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
+   music: "M9 18V6l12-3v12M9 9l12-3M9 18c0 1.1-1.3 2-3 2s-3-.9-3-2 1.3-2 3-2 3 .9 3 2Zm12-3c0 1.1-1.3 2-3 2s-3-.9-3-2 1.3-2 3-2 3 .9 3 2Z",
+diff --git a/src/gameStreamingApi.ts b/src/gameStreamingApi.ts
+new file mode 100644
+index 0000000..1ee6c5a
+--- /dev/null
++++ b/src/gameStreamingApi.ts
+@@ -0,0 +1,12 @@
++// Aster, © 2026 LoZazaMastro. GPL-3.0-or-later with the terms in NOTICE.md: keep this line.
++import { invoke } from "./asterApi";
++export type StreamingClient = { id: string; name: string };
++export type StreamingHost = { id: string; name: string; status: string };
++export type StreamingGame = { id: number; uuid: string | null; name: string; hidden: boolean; direct: boolean; artwork: string | null };
++export type StreamingSnapshot = { games: StreamingGame[]; live: boolean; warning: string | null };
++export const streamingClients = () => invoke<StreamingClient[]>("game_streaming_clients");
++export const streamingHosts = (clientId: string) => invoke<StreamingHost[]>("game_streaming_hosts", { clientId });
++export const streamingRefresh = (clientId: string, hostId: string) => invoke<StreamingSnapshot>("game_streaming_refresh", { clientId, hostId });
++export const streamingPlay = (clientId: string, hostId: string, game: StreamingGame) =>
++  invoke<void>("game_streaming_play", { key: { clientId, hostId, id: game.id, uuid: game.uuid } });
++export const streamingSession = () => invoke<{ status: "idle" | "clientOpen" }>("game_streaming_session");
+diff --git a/src/serviceLinks.ts b/src/serviceLinks.ts
+index 06192bd..e52baf5 100644
+--- a/src/serviceLinks.ts
++++ b/src/serviceLinks.ts
+@@ -2,10 +2,10 @@
+ import { create } from "zustand";
+ 
+ type MusicLink = "spotifyWeb" | "spotifyConnect" | "spotifyProfile" | "youtubeMusic";
+-export type ServiceLinks = Record<MusicLink, boolean> & { stremio: boolean; cinemaOffline: boolean; stremioProfile: string | null };
++export type ServiceLinks = Record<MusicLink, boolean> & { gameStreaming?: boolean; stremio: boolean; cinemaOffline: boolean; stremioProfile: string | null };
+ 
+ export const useServiceLinks = create<ServiceLinks>(() => ({
+-  cinemaOffline: false, stremio: false, stremioProfile: null, spotifyWeb: false, spotifyConnect: false, spotifyProfile: false, youtubeMusic: false,
++  gameStreaming: false, cinemaOffline: false, stremio: false, stremioProfile: null, spotifyWeb: false, spotifyConnect: false, spotifyProfile: false, youtubeMusic: false,
+ }));
+ 
+ const revisions: Record<MusicLink, number> = { spotifyWeb: 0, spotifyConnect: 0, spotifyProfile: 0, youtubeMusic: 0 };
+diff --git a/src/types.ts b/src/types.ts
+index 46edbdc..2e7591a 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -278,7 +278,7 @@ export interface Settings {
+ 
+ export type HeroMode = "fit" | "full";
+ export type ThemeMode = "dark" | "light";
+-export type BuiltinTab = "home" | "tonight" | "apps" | "library" | "emulation" | "steam" | "gamepass" | "xboxstore" | "music" | "spotify" | "youtubeMusic" | "streaming" | "news" | "discord" | "settings";
++export type BuiltinTab = "home" | "tonight" | "apps" | "library" | "gameStreaming" | "emulation" | "steam" | "gamepass" | "xboxstore" | "music" | "spotify" | "youtubeMusic" | "streaming" | "news" | "discord" | "settings";
+ export type TabRuleKind = "title" | "source" | "installed" | "favorite" | "played" | "unplayed" | "tag" | "folder" | "minutes" | "size";
+ export type TabRule = { kind: TabRuleKind; value?: string; exclude?: boolean };
+ export type CustomTab = { id: string; name: string; hidden?: boolean; match: "all" | "any"; rules: TabRule[] };
+diff --git a/src/views/GameStreamingTab.tsx b/src/views/GameStreamingTab.tsx
+new file mode 100644
+index 0000000..a559ece
+--- /dev/null
++++ b/src/views/GameStreamingTab.tsx
+@@ -0,0 +1,159 @@
++// Aster, © 2026 LoZazaMastro. GPL-3.0-or-later with the terms in NOTICE.md: keep this line.
++import { useEffect, useRef, useState } from "react";
++import { Layer, useInput } from "../input";
++import { useHints } from "../components/Hints";
++import { Img } from "../components/Img";
++import { TextPrompt } from "../components/TextPrompt";
++import { t } from "../i18n";
++import { streamingClients, streamingHosts, streamingRefresh, streamingPlay, streamingSession, type StreamingClient, type StreamingHost, type StreamingGame, type StreamingSnapshot } from "../gameStreamingApi";
++import { useStore } from "../store";
++import "./game-streaming.css";
++
++type Choice = { client: StreamingClient; host: StreamingHost };
++const choiceKey = (c: Choice) => JSON.stringify([c.client.id,c.host.id]);
++const describe = (s: string) => ({ on: "Online", playing: "Playing", away: "Unavailable", unpaired: "Not paired", unknown: "Unknown" } as Record<string,string>)[s] ?? "Unknown";
++export function GameStreamingTab({ active }: { active: boolean }) {
++  const [choices,setChoices] = useState<Choice[]>([]);
++  const [selected,setSelected] = useState("");
++  const [snapshot,setSnapshot] = useState<StreamingSnapshot | null>(null);
++  const [warning,setWarning] = useState("");
++  const [busy,setBusy] = useState(false);
++  const [session,setSession] = useState(false);
++  const [query,setQuery] = useState("");
++  const [searching,setSearching] = useState(false);
++  const [focus,setFocus] = useState(0);
++  const pending = useRef(false);
++  const alive = useRef(true);
++  const root = useRef<HTMLElement>(null);
++  const cache = useRef(new Map<string,StreamingSnapshot>());
++  const selectedRef = useRef("");
++  const choicesRef = useRef<Choice[]>([]);
++  const games = useStore(s => s.games);
++  const choice = choices.find(c => choiceKey(c) === selected);
++  const visible = (snapshot?.games ?? []).filter(g => !g.hidden && g.name.toLowerCase().includes(query.toLowerCase())).sort((a,b) => a.name.localeCompare(b.name));
++  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
++  function select(c: Choice) {
++    const key = choiceKey(c);
++    selectedRef.current = key;
++    setSelected(key); setFocus(0);
++    const old=cache.current.get(key);
++    setSnapshot(old ? {...old,live:false} : null);
++    setWarning("");
++  }
++  async function refresh(discover = false) {
++    if (pending.current) return;
++    pending.current = true; setBusy(true); setWarning("");
++    try {
++      const status=await streamingSession();
++      if (!alive.current) return;
++      setSession(status.status === "clientOpen");
++      if (status.status !== "idle") return;
++      let chosen=choicesRef.current.find(c => choiceKey(c)===selectedRef.current);
++      if (discover || !chosen) {
++        const clients = await streamingClients();
++        const next: Choice[] = [];
++        const errors: string[] = [];
++        for (const client of clients) {
++          try { for (const host of await streamingHosts(client.id)) next.push({client,host}); }
++          catch { errors.push(client.name); }
++        }
++        if (!alive.current) return;
++        if (errors.length) setWarning(t("Could not refresh existing client") + ": " + errors.join(", "));
++        // Keep the prior choices only for clients whose enumeration failed.
++        for (const c of choicesRef.current) if (errors.includes(c.client.name)) next.push(c);
++        choicesRef.current=next; setChoices(next);
++        chosen=next.find(c => choiceKey(c)===selectedRef.current) ?? next[0];
++        if (!chosen) { setSnapshot(null); setSelected(""); selectedRef.current=""; return; }
++        if (choiceKey(chosen)!==selectedRef.current) select(chosen);
++      }
++      const key=choiceKey(chosen);
++      const result=await streamingRefresh(chosen.client.id,chosen.host.id);
++      if (!alive.current) return;
++      cache.current.set(key,result);
++      if (selectedRef.current===key) setSnapshot(result);
++    } catch(e) {
++      if (alive.current) {
++        setWarning(String(e));
++        setSnapshot(prev => prev ? {...prev,live:false} : null);
++      }
++    } finally { pending.current=false; if (alive.current) setBusy(false); }
++  }
++  useEffect(() => {
++    if (!active) return;
++    void refresh(true);
++    const id=window.setInterval(() => {
++      if (document.hasFocus()) void refresh(true);
++    }, 60000);
++    return () => window.clearInterval(id);
++    // Refresh captures current selection through selectedRef; recreate timer when host choices change.
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [active,selected]);
++  useEffect(() => {
++    if (!active || !session) return;
++    const id=window.setInterval(() => void streamingSession().then(s=>{
++      if (!alive.current) return;
++      if (s.status==="idle") {setSession(false); void refresh(true);}
++    }).catch(()=>{}),1500);
++    return () => window.clearInterval(id);
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  },[active,session]);
++  async function play(g: StreamingGame) {
++    if (pending.current || !choice || !snapshot?.live || !g.direct || session) return;
++    pending.current=true; setBusy(true);setWarning("");
++    try {
++      await streamingPlay(choice.client.id,choice.host.id,g);
++      if (alive.current) setSession(true);
++    } catch(e) { if (alive.current) setWarning(String(e)); }
++    finally {pending.current=false; if (alive.current) setBusy(false);}
++  }
++  const count=choices.length+1+visible.length;
++  const buttons = () => Array.from(root.current?.querySelectorAll<HTMLButtonElement>("[data-stream-action]") ?? []);
++  function move(index:number) {
++    const i=Math.max(0,Math.min(index,count-1));setFocus(i);
++    buttons()[i]?.focus({preventScroll:true});
++    buttons()[i]?.scrollIntoView({block:"nearest",inline:"nearest"});
++  }
++  useInput(a=>{
++    if (!document.hasFocus() || session) return false;
++    if (a==="y" || a==="search") {setSearching(true);return;}
++    if (a==="b" && query) {setQuery("");return;}
++    if (a==="x") {void refresh(true);return;}
++    if (a==="a") {buttons()[Math.min(focus,count-1)]?.click();return "silent";}
++    const offset=choices.length+1;
++    if (a==="left") {if(focus===0)return "edge";move(focus-1);return;}
++    if (a==="right") {if(focus>=count-1)return "edge";move(focus+1);return;}
++    if (a==="down") {if(focus>=count-1)return "edge";move(focus<offset?offset:focus+4);return;}
++    if (a==="up") {if(focus<offset)return "edge";move(focus-offset<4?0:focus-4);return;}
++    return false;
++  },Layer.view,active&&!searching);
++  useHints([["a","Select"],["x","Refresh"],["y","Search"]],Layer.view,active&&!session&&!searching);
++  const cover = (game: StreamingGame) => {
++    const matches=games.filter(g=>g.kind!=="app" && g.name.toLowerCase()===game.name.toLowerCase());
++    return matches.length===1 ? matches[0].art.cover?.[0] : undefined;
++  };
++  return <main ref={root} className="game-streaming-tab">
++    <header><h1>{t("Streaming")}</h1><p>{t("Games published by your existing streaming PCs")}</p></header>
++    <div className="game-streaming-hosts">
++      {choices.map((c,i)=><button type="button" key={choiceKey(c)} data-stream-action className={focus===i?"is-focused":""} aria-pressed={selected===choiceKey(c)} onClick={()=>{if(!pending.current)select(c);}} onFocus={()=>setFocus(i)}>
++        <strong>{c.host.name}</strong><small>{c.client.name} · {t(describe(c.host.status))}</small>
++      </button>)}
++      <button type="button" data-stream-action className={focus===choices.length?"is-focused":""} onFocus={()=>setFocus(choices.length)} onClick={()=>void refresh(true)}>{t("Refresh")}</button>
++    </div>
++    <div role="status" aria-live="polite">
++      {busy ? t("Checking existing streaming client…") : session ? t("Client opened. Exit streaming using its own controls.") : warning || snapshot?.warning || (snapshot && !snapshot.live ? t("Cached library — launch unavailable") : !choice ? t("No existing paired PCs detected") : "")}
++    </div>
++    {query && <p>{t("Search")}: {query}</p>}
++    <div className="game-streaming-grid">
++      {visible.map((g,i)=>{
++        const index=choices.length+1+i;
++        const art=g.artwork ?? cover(g);
++        return <button type="button" key={g.uuid??g.id} data-stream-action className={focus===index?"is-focused":""}
++          aria-disabled={!snapshot?.live||!g.direct||busy||session} onFocus={()=>setFocus(index)} onClick={()=>void play(g)}>
++          <span className="game-streaming-cover">{art?<Img srcs={[art]} lazy fallback={<span>{g.name.slice(0,1)}</span>} />:<span>{g.name.slice(0,1)}</span>}</span>
++          <strong>{g.name}</strong><small>{!g.direct?t("Use existing client"):t("Stream")}</small>
++        </button>;
++      })}
++    </div>
++    {searching && <TextPrompt title={t("Search")} hint={t("Streaming")} initial={query} maxLength={60} onDone={value=>{if(value!==null)setQuery(value.trim());setSearching(false);setFocus(0);}} />}
++  </main>;
++}
+diff --git a/src/views/game-streaming.css b/src/views/game-streaming.css
+new file mode 100644
+index 0000000..ca25a52
+--- /dev/null
++++ b/src/views/game-streaming.css
+@@ -0,0 +1,29 @@
++/* Aster, © 2026 LoZazaMastro. GPL-3.0-or-later with the terms in NOTICE.md: keep this line. */
++.game-streaming-tab {
++  box-sizing: border-box;
++  height: 100%;
++  overflow-y: auto;
++  padding: 2rem 3.5rem 5rem;
++  color: inherit;
++}
++.game-streaming-tab header h1 { margin: 0 0 .3rem; font-size: 2.2rem; }
++.game-streaming-tab header p { opacity: .72; margin: 0 0 1.2rem; }
++.game-streaming-hosts { display: flex; gap: .7rem; overflow-x: auto; padding: .4rem .25rem .9rem; }
++.game-streaming-tab button {
++  cursor: pointer; background: rgba(128,128,128,.16); color: inherit;
++  border: 2px solid transparent; border-radius: .65rem; padding: .65rem;
++  text-align: left; min-width: 0;
++}
++.game-streaming-tab button.is-focused, .game-streaming-tab button:focus-visible {
++  border-color: var(--accent, #ffcf12); outline: none;
++}
++.game-streaming-hosts button { flex: 0 0 auto; min-width: 7rem; max-width: 17rem; }
++.game-streaming-hosts button[aria-pressed="true"] { background: rgba(128,128,128,.35); }
++.game-streaming-tab strong, .game-streaming-tab small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++.game-streaming-tab small { opacity: .72; margin-top: .25rem; }
++.game-streaming-tab [role="status"] { min-height: 1.7rem; opacity: .8; }
++.game-streaming-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: .85rem; }
++.game-streaming-grid button[aria-disabled="true"] { opacity: .65; cursor: default; }
++.game-streaming-cover { display: grid; place-items: center; aspect-ratio: 3/4; overflow: hidden; border-radius: .4rem; margin-bottom: .5rem; background: linear-gradient(145deg,rgba(128,128,128,.2),rgba(128,128,128,.05)); }
++.game-streaming-cover > span { font-size: 3rem; opacity: .65; }
++.game-streaming-cover img { width: 100%; height: 100%; object-fit: cover; }
