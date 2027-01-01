@@ -731,7 +731,7 @@ index 5bcc9e6..03469f0 100644
          }
      }
 diff --git a/src-tauri/src/handheld_asus.rs b/src-tauri/src/handheld_asus.rs
-index 6430a71..6bd5f9b 100644
+index 6430a71..6ba1eda 100644
 --- a/src-tauri/src/handheld_asus.rs
 +++ b/src-tauri/src/handheld_asus.rs
 @@ -3,13 +3,17 @@
@@ -754,7 +754,7 @@ index 6430a71..6bd5f9b 100644
  
  const CONTROL: u32 = 0x0022_240C;
  // "DSTS" and "DEVS", the two methods of the device: read and write.
-@@ -18,6 +22,332 @@ const WRITE: u32 = 0x5356_4544;
+@@ -18,6 +22,333 @@ const WRITE: u32 = 0x5356_4544;
  /// Sustained limit, slow boost, fast boost, in the order they are written.
  const RAILS: [u32; 3] = [0x0012_00A3, 0x0012_00A0, 0x0012_00C1];
  const PROFILE: u32 = 0x0012_0075;
@@ -920,7 +920,8 @@ index 6430a71..6bd5f9b 100644
 +
 +    unsafe fn release(obj: *mut c_void) {
 +        if obj.is_null() { return; }
-+        let func: unsafe extern "system" fn(*mut c_void) -> i64 = std::mem::transmute(*vtbl(obj).add(2));
++        // IADLXInterface vtable: [0] Acquire, [1] Release, [2] QueryInterface (NOT IUnknown order!).
++        let func: unsafe extern "system" fn(*mut c_void) -> i64 = std::mem::transmute(*vtbl(obj).add(1));
 +        func(obj);
 +    }
 +
@@ -1087,7 +1088,7 @@ index 6430a71..6bd5f9b 100644
  
  fn open() -> Option<OwnedHandle> {
      let path: Vec<u16> = r"\\.\ATKACPI".encode_utf16().chain([0]).collect();
-@@ -74,30 +404,63 @@ fn write(device: &OwnedHandle, rails: [u32; 3]) -> Option<()> {
+@@ -74,30 +405,63 @@ fn write(device: &OwnedHandle, rails: [u32; 3]) -> Option<()> {
      None
  }
  
