@@ -336,7 +336,7 @@ index 300cc6c..f13d7fb 100644
          if !dashboard && crate::launcher::xbox_game_bar(app, foreground) {
              if crate::app_controller::open_game_bar(foreground) { return; }
 diff --git a/src-tauri/src/handheld.rs b/src-tauri/src/handheld.rs
-index 5bcc9e6..193b08e 100644
+index 5bcc9e6..b8f5304 100644
 --- a/src-tauri/src/handheld.rs
 +++ b/src-tauri/src/handheld.rs
 @@ -17,10 +17,33 @@ impl Limits {
@@ -395,16 +395,16 @@ index 5bcc9e6..193b08e 100644
 -            else if code.starts_with("RC73YA") { Board::Asus(limits(7, 20, 20), [14, 19]) }
 -            else { Board::Programs });
 +        return Some(if code.starts_with("RC71") {
-+            Board::Asus(limits(7, 25, 30), [15, 15], AllySpec { name: "ROG Ally", silent: 10, performance: 15, turbo: 25, turbo_plugged: 30 })
++            Board::Asus(limits(7, 25, 35), [15, 15], AllySpec { name: "ROG Ally", silent: 10, performance: 15, turbo: 25, turbo_plugged: 30 })
 +        } else if code.starts_with("RC72") {
-+            Board::Asus(limits(7, 25, 30), [15, 15], AllySpec { name: "ROG Ally X", silent: 13, performance: 17, turbo: 25, turbo_plugged: 30 })
++            Board::Asus(limits(7, 25, 35), [15, 15], AllySpec { name: "ROG Ally X", silent: 13, performance: 17, turbo: 25, turbo_plugged: 30 })
 +        } else if code.starts_with("RC73XA") || code.starts_with("RC73X") {
 +            Board::Asus(limits(7, 25, 35), [14, 19], AllySpec { name: "ROG Xbox Ally X", silent: 13, performance: 17, turbo: 25, turbo_plugged: 35 })
 +        } else if code.starts_with("RC74XA") || code.starts_with("RC74X") {
 +            Board::Asus(limits(7, 25, 35), [14, 19], AllySpec { name: "ROG Xbox Ally X20", silent: 13, performance: 17, turbo: 25, turbo_plugged: 35 })
 +        } else if code.starts_with("RC73YA") || code.starts_with("RC73Y") {
-+            // The ROG Xbox Ally's Silent is 6 W (falling back to 7 W if refused), Performance 15 W, Turbo 20 W.
-+            Board::Asus(limits(7, 20, 20), [14, 19], AllySpec { name: "ROG Xbox Ally", silent: 6, performance: 15, turbo: 20, turbo_plugged: 20 })
++            // The ROG Xbox Ally's Silent is 6 W (falling back to 7 W if refused), Performance 15 W, Turbo 20 W (up to 35 W manual when plugged in).
++            Board::Asus(limits(7, 20, 35), [14, 19], AllySpec { name: "ROG Xbox Ally", silent: 6, performance: 15, turbo: 20, turbo_plugged: 20 })
 +        } else { Board::Programs });
      }
      if maker == "LENOVO" {
@@ -426,7 +426,7 @@ index 5bcc9e6..193b08e 100644
  
  /// The makers' programs by their Start menu names, and the one people put in their place.
  const PROGRAMS: [&str; 7] = ["armoury crate", "legion space", "msi center m", "ayaspace", "onexconsole", "one launcher", "handheld companion"];
-@@ -121,16 +152,100 @@ pub(crate) fn maker_app(name: &str) -> bool { board().is_some() && named_as_make
+@@ -121,16 +152,110 @@ pub(crate) fn maker_app(name: &str) -> bool { board().is_some() && named_as_make
  pub(crate) struct Power { min: u32, max: u32, watts: Option<u32> }
  
  #[derive(Serialize)]
@@ -451,6 +451,10 @@ index 5bcc9e6..193b08e 100644
 +    vrr_enabled: bool,
 +    fps_supported: bool,
 +    fps_limit: u32,
++    armoury_installed: bool,
++    armoury_paused: bool,
++    vram_mb: Option<u32>,
++    vram_choices_mb: Vec<u32>,
 +}
 +
 +#[cfg(windows)]
@@ -461,6 +465,8 @@ index 5bcc9e6..193b08e 100644
 +    let plugged = (available && state.ACLineStatus <= 1).then_some(state.ACLineStatus == 1);
 +    let (cpu_temp, gpu_temp, fan_rpm) = crate::handheld_asus::sensors();
 +    let adlx = crate::handheld_asus::adlx_read();
++    let (armoury_installed, armoury_paused) = crate::handheld_asus::armoury::status();
++    let vram = crate::handheld_asus::vram::read();
 +    let charge_limit = saved_charge_limit
 +        .or_else(|| saved_charge.map(|on| if on { 80 } else { 100 }))
 +        .unwrap_or(100);
@@ -480,6 +486,10 @@ index 5bcc9e6..193b08e 100644
 +        vrr_enabled: adlx.vrr_enabled,
 +        fps_supported: adlx.fps_supported,
 +        fps_limit: if adlx.fps_enabled { adlx.fps_limit } else { 0 },
++        armoury_installed,
++        armoury_paused,
++        vram_mb: vram.current_mb,
++        vram_choices_mb: vram.choices_mb,
 +    }
 +}
  
@@ -529,7 +539,7 @@ index 5bcc9e6..193b08e 100644
  }
  
  /// No watts: the maker's own limits again.
-@@ -139,11 +254,31 @@ pub(crate) async fn handheld_set_limit(watts: Option<u32>) -> Result<Status, Str
+@@ -139,11 +264,43 @@ pub(crate) async fn handheld_set_limit(watts: Option<u32>) -> Result<Status, Str
      tauri::async_runtime::spawn_blocking(move || power::set_limit(watts)).await.ok().flatten().ok_or_else(|| REFUSED.into())
  }
  
@@ -558,10 +568,22 @@ index 5bcc9e6..193b08e 100644
 +    tauri::async_runtime::spawn_blocking(move || power::set_fps_limit(fps)).await.ok().flatten().ok_or_else(|| "AMD driver did not accept frame rate cap".into())
 +}
 +
++#[tauri::command]
++pub(crate) async fn handheld_set_armoury_control(pause_armoury: bool) -> Result<Status, String> {
++    tauri::async_runtime::spawn_blocking(move || power::set_armoury_control(pause_armoury))
++        .await.map_err(|e| e.to_string())?
++}
++
++#[tauri::command]
++pub(crate) async fn handheld_set_vram(megabytes: u32) -> Result<Status, String> {
++    tauri::async_runtime::spawn_blocking(move || power::set_vram(megabytes))
++        .await.ok().flatten().ok_or_else(|| "Firmware did not accept that GPU memory size".into())
++}
++
  pub(crate) use power::{leave, sleeping, start, stop, woke};
  
  #[cfg(not(windows))]
-@@ -152,7 +287,11 @@ mod power {
+@@ -152,7 +309,13 @@ mod power {
      pub(super) fn here() -> bool { false }
      pub(super) fn status() -> Option<Status> { None }
      pub(super) fn set_limit(_: Option<u32>) -> Option<Status> { None }
@@ -570,10 +592,12 @@ index 5bcc9e6..193b08e 100644
 +    pub(super) fn set_charge_limit(_: u32) -> Option<Status> { None }
 +    pub(super) fn set_vrr(_: bool) -> Option<Status> { None }
 +    pub(super) fn set_fps_limit(_: u32) -> Option<Status> { None }
++    pub(super) fn set_armoury_control(_: bool) -> Result<Status, String> { Err("Not supported on this device".into()) }
++    pub(super) fn set_vram(_: u32) -> Option<Status> { None }
      pub(crate) fn start(_: &tauri::AppHandle) {}
      pub(crate) fn leave(_: &std::path::Path) {}
      pub(crate) fn stop() {}
-@@ -192,9 +331,13 @@ mod power {
+@@ -192,9 +355,13 @@ mod power {
          /// The player's choice; empty is «Automatic».
          chosen: Option<u32>,
          applied: Option<Applied>,
@@ -588,7 +612,7 @@ index 5bcc9e6..193b08e 100644
  
      static WORK: Mutex<Option<Work>> = Mutex::new(None);
      /// One more at each change: a check left waiting by an earlier one is dropped.
-@@ -213,7 +356,7 @@ mod power {
+@@ -213,7 +380,7 @@ mod power {
  
      fn device(board: Board, order: Order, patience: Duration) -> Option<Reading> {
          let reading = match board {
@@ -597,7 +621,7 @@ index 5bcc9e6..193b08e 100644
              Board::Lenovo(limits) => lenovo::ask(limits, order, patience),
              Board::Programs => None,
          };
-@@ -299,7 +442,7 @@ mod power {
+@@ -299,7 +466,7 @@ mod power {
      impl Work {
          /// On the disk before the device is told, also if the power goes a moment later.
          fn save(&self) -> bool {
@@ -606,7 +630,7 @@ index 5bcc9e6..193b08e 100644
                  match std::fs::remove_file(&self.file) {
                      Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                      _ => Ok(()),
-@@ -369,10 +512,12 @@ mod power {
+@@ -369,10 +536,12 @@ mod power {
          }
  
          fn status(&self, now: &Reading) -> Status {
@@ -620,7 +644,7 @@ index 5bcc9e6..193b08e 100644
              }
          }
      }
-@@ -390,7 +535,65 @@ mod power {
+@@ -390,7 +559,65 @@ mod power {
                  if CHANGE.load(Ordering::Acquire) != change { return; }
                  let Some(work) = guard.as_mut() else { return };
                  let Some(now) = device(work.board, Order::Read, PATIENCE) else { continue };
@@ -687,7 +711,7 @@ index 5bcc9e6..193b08e 100644
              }
          });
      }
-@@ -405,7 +608,7 @@ mod power {
+@@ -405,7 +632,7 @@ mod power {
          static NOTED: AtomicBool = AtomicBool::new(false);
          if !NOTED.swap(true, Ordering::AcqRel) { crate::log::info(&format!("handheld: the device answers {now:?}")); }
          // A device that did not answer has no rows this time; the next opening asks again.
@@ -696,7 +720,7 @@ index 5bcc9e6..193b08e 100644
          work.step_aside(&now);
          Some(work.status(&now))
      }
-@@ -429,24 +632,101 @@ mod power {
+@@ -429,24 +656,136 @@ mod power {
              work.note.chosen = earlier.filter(|_| work.note.applied.is_some_and(|applied| applied.written.is_some()));
              work.save();
          }
@@ -784,6 +808,19 @@ index 5bcc9e6..193b08e 100644
 +        Some(status)
 +    }
 +
++    pub(super) fn set_vram(megabytes: u32) -> Option<Status> {
++        let guard = lock();
++        let work = guard.as_ref()?;
++        if !matches!(work.board, Board::Asus(..)) { return None; }
++        asus::vram::write(megabytes)?;
++        let now = device(work.board, Order::Read, PATIENCE)?;
++        let status = work.status(&now);
++        let app = work.app.clone();
++        drop(guard);
++        announce(&app);
++        Some(status)
++    }
++
 +    pub(super) fn set_fps_limit(fps: u32) -> Option<Status> {
 +        let guard = lock();
 +        let work = guard.as_ref()?;
@@ -797,10 +834,32 @@ index 5bcc9e6..193b08e 100644
 +        Some(status)
 +    }
 +
++    pub(super) fn set_armoury_control(pause_armoury: bool) -> Result<Status, String> {
++        let (board, data_dir, app) = {
++            let guard = lock();
++            let work = guard.as_ref().ok_or("Handheld controls are not initialized")?;
++            if !matches!(work.board, Board::Asus(..)) { return Err("Only available on ROG Ally devices".into()); }
++            let data_dir = work.file.parent().unwrap_or_else(|| Path::new(".")).to_owned();
++            (work.board, data_dir, work.app.clone())
++        };
++        if pause_armoury {
++            asus::armoury::pause(&data_dir)?;
++        } else {
++            asus::armoury::restore(&data_dir, true)?;
++        }
++        let guard = lock();
++        let work = guard.as_ref().ok_or("Handheld controls are not initialized")?;
++        let now = device(board, Order::Read, PATIENCE).ok_or("Could not read device status")?;
++        let status = work.status(&now);
++        drop(guard);
++        announce(&app);
++        Ok(status)
++    }
++
      /// The player's limit again: at the start, after a sleep, with the charger plugged or unplugged. True when there is
      /// nothing left to do.
      fn resume(why: &str) -> bool {
-@@ -485,7 +765,7 @@ mod power {
+@@ -485,7 +824,7 @@ mod power {
              Err(error) => return crate::log::warn(&format!("handheld: the power limit written down cannot be read, left alone this time ({error})")),
          };
          let waiting = note.chosen.is_some() || note.applied.is_some();
@@ -809,7 +868,22 @@ index 5bcc9e6..193b08e 100644
          follow_charger();
          if waiting { resume_later(Duration::ZERO, "Aster started"); }
      }
-@@ -512,7 +792,10 @@ mod power {
+@@ -504,7 +843,13 @@ mod power {
+             }
+         };
+         // Taken away: nothing is changed any more after the maker's limits went back.
+-        if let Some(mut work) = guard.take() { work.give_back("Aster is closing", Duration::from_secs(3)); }
++        if let Some(mut work) = guard.take() {
++            let data_dir = work.file.parent().unwrap_or_else(|| Path::new(".")).to_owned();
++            work.give_back("Aster is closing", Duration::from_secs(3));
++            if matches!(work.board, Board::Asus(..)) {
++                let _ = asus::armoury::restore(&data_dir, false);
++            }
++        }
+     }
+ 
+     /// Windows gives a program two seconds here: enough for ASUS' device, not for the elevated task. A Legion Go keeps
+@@ -512,7 +857,10 @@ mod power {
      pub(crate) fn sleeping() {
          if !matches!(board(), Some(Board::Asus(..))) { return; }
          CHANGE.fetch_add(1, Ordering::AcqRel);
@@ -821,7 +895,7 @@ index 5bcc9e6..193b08e 100644
      }
  
      pub(crate) fn woke() {
-@@ -540,9 +823,21 @@ mod power {
+@@ -540,9 +888,21 @@ mod power {
              let charger = on_charger();
              if CHARGER.swap(charger, Ordering::AcqRel) == charger { return; }
              *last() = None;
@@ -846,16 +920,23 @@ index 5bcc9e6..193b08e 100644
              drop(guard);
              resume(if charger { "the charger was plugged in" } else { "the charger was unplugged" });
          });
-@@ -648,7 +943,7 @@ mod tests {
+@@ -648,12 +1008,12 @@ mod tests {
              ("LENOVO", "83DE", "LENOVO", "LNVNB161216"), ("ZOTAC", "ZBOX-EN374070C", "ZOTAC", "ZBOX"), ("", "", "", "")] {
              assert_eq!(board_of(maker, product, board_maker, board), None, "{product}");
          }
 -        let watts = |board: &str| match board_of(ASUS, "", ASUS, board) { Some(Board::Asus(limits, boost)) => Some((limits, boost)), _ => None };
+-        assert_eq!(watts("RC71L"), Some((Limits { min: 7, battery: 25, charger: 30 }, [15, 15])));
 +        let watts = |board: &str| match board_of(ASUS, "", ASUS, board) { Some(Board::Asus(limits, boost, _)) => Some((limits, boost)), _ => None };
-         assert_eq!(watts("RC71L"), Some((Limits { min: 7, battery: 25, charger: 30 }, [15, 15])));
++        assert_eq!(watts("RC71L"), Some((Limits { min: 7, battery: 25, charger: 35 }, [15, 15])));
          assert_eq!(watts("RC72LA"), watts("RC71L"));
          assert_eq!(watts("RC73XA"), Some((Limits { min: 7, battery: 25, charger: 35 }, [14, 19])));
-@@ -668,7 +963,7 @@ mod tests {
+         assert_eq!(watts("RC74XA"), watts("RC73XA"));
+-        assert_eq!(watts("RC73YA"), Some((Limits { min: 7, battery: 20, charger: 20 }, [14, 19])));
++        assert_eq!(watts("RC73YA"), Some((Limits { min: 7, battery: 20, charger: 35 }, [14, 19])));
+         // The code is in the name of the PC too. One nobody has measured yet has its program only.
+         assert_eq!(board_of(ASUS, "ROG Xbox Ally RC73YA_RC73YA", "", ""), board_of(ASUS, "", ASUS, "RC73YA"));
+         assert_eq!(board_of(ASUS, "", ASUS, "RC75XA"), Some(Board::Programs));
+@@ -668,7 +1028,7 @@ mod tests {
      #[test]
      fn the_range_of_every_model_makes_sense() {
          for (maker, product, board) in [("ASUS", "", "RC71L"), ("ASUS", "", "RC72LA"), ("ASUS", "", "RC73XA"), ("ASUS", "", "RC73YA"), ("LENOVO", "83E1", ""), ("LENOVO", "83L3", ""), ("LENOVO", "83N0", "")] {
@@ -865,7 +946,7 @@ index 5bcc9e6..193b08e 100644
          }
      }
 diff --git a/src-tauri/src/handheld_asus.rs b/src-tauri/src/handheld_asus.rs
-index 6430a71..db7c616 100644
+index 6430a71..30eb82e 100644
 --- a/src-tauri/src/handheld_asus.rs
 +++ b/src-tauri/src/handheld_asus.rs
 @@ -3,13 +3,17 @@
@@ -888,7 +969,7 @@ index 6430a71..db7c616 100644
  
  const CONTROL: u32 = 0x0022_240C;
  // "DSTS" and "DEVS", the two methods of the device: read and write.
-@@ -18,6 +22,333 @@ const WRITE: u32 = 0x5356_4544;
+@@ -18,6 +22,638 @@ const WRITE: u32 = 0x5356_4544;
  /// Sustained limit, slow boost, fast boost, in the order they are written.
  const RAILS: [u32; 3] = [0x0012_00A3, 0x0012_00A0, 0x0012_00C1];
  const PROFILE: u32 = 0x0012_0075;
@@ -1219,10 +1300,315 @@ index 6430a71..db7c616 100644
 +pub(crate) fn adlx_read() -> AdlxState { adlx::read() }
 +pub(crate) fn adlx_set_vrr(on: bool) -> Option<AdlxState> { adlx::set_vrr(on) }
 +pub(crate) fn adlx_set_fps_limit(fps: u32) -> Option<AdlxState> { adlx::set_fps_limit(fps) }
++
++/// ASUS ROG Ally VRAM (UMA frame buffer) allocation via ATKACPI, following Scarlett's `AsusVideoMemory`.
++/// Supports both the newer firmware-listed setting (`0x000600C4`) and the older fixed-table setting
++/// (`0x000600C1`), with strict write validation so `0x100` / `0x101` are never written.
++pub(crate) mod vram {
++    use super::{open, send, set, CONTROL, READ};
++    use std::os::windows::io::AsRawHandle;
++    use std::ptr::null_mut;
++    use windows_sys::Win32::System::IO::DeviceIoControl;
++
++    const LISTED_SETTING: u32 = 0x0006_00C4;
++    const FIXED_SETTING: u32 = 0x0006_00C1;
++    const PRESENT_BIT: u32 = 0x0001_0000;
++    const HALF_GB_BIT: u32 = 0x0002_0000;
++    const UNAVAIL_BIT: u32 = 0x0008_0000;
++    const MAX_LISTED: usize = (64 - 6) / 2;
++
++    const FIXED_TABLE: [(u32, u32); 9] = [
++        (0x000, 0),
++        (0x102, 1024),
++        (0x103, 2048),
++        (0x104, 3072),
++        (0x105, 4096),
++        (0x107, 5120),
++        (0x108, 6144),
++        (0x109, 7168),
++        (0x106, 8192),
++    ];
++
++    #[derive(Clone, Debug, Default, PartialEq, Eq)]
++    pub(crate) struct VramState {
++        pub(crate) choices_mb: Vec<u32>,
++        pub(crate) current_mb: Option<u32>,
++    }
++
++    struct Listed {
++        values: Vec<u32>,
++        unit_mb: u32,
++        stored: u32,
++    }
++
++    fn read_listed(device: &std::os::windows::io::OwnedHandle) -> Option<Listed> {
++        // Method (4) + len=12 (4) + device_id (4) + 8 zero bytes = 20 bytes
++        let mut input = [0u8; 20];
++        input[0..4].copy_from_slice(&READ.to_le_bytes());
++        input[4..8].copy_from_slice(&12u32.to_le_bytes());
++        input[8..12].copy_from_slice(&LISTED_SETTING.to_le_bytes());
++        let mut output = [0u8; 64];
++        let mut returned = 0u32;
++        let ok = unsafe {
++            DeviceIoControl(
++                device.as_raw_handle(),
++                CONTROL,
++                input.as_ptr().cast(),
++                input.len() as u32,
++                output.as_mut_ptr().cast(),
++                output.len() as u32,
++                &mut returned,
++                null_mut(),
++            )
++        };
++        if ok == 0 { return None; }
++        let status = u32::from_le_bytes([output[0], output[1], output[2], output[3]]);
++        if (status & PRESENT_BIT) == 0 || (status & UNAVAIL_BIT) != 0 { return None; }
++        let count = ((status & 0xFFFF) as usize).min(MAX_LISTED);
++        if count < 2 { return None; }
++        let unit_mb = if (status & HALF_GB_BIT) != 0 { 512 } else { 1 };
++        let mut values = vec![0u32];
++        for i in 1..count {
++            let off = 6 + 2 * i;
++            if off + 2 > output.len() { break; }
++            let val = u16::from_le_bytes([output[off], output[off + 1]]) as u32;
++            if !values.contains(&val) { values.push(val); }
++        }
++        if values.len() < 2 { return None; }
++        let stored = u32::from_le_bytes([output[4], output[5], output[6], output[7]]);
++        Some(Listed { values, unit_mb, stored })
++    }
++
++    pub(crate) fn read() -> VramState {
++        let Some(device) = open() else { return VramState::default() };
++        if let Some(listed) = read_listed(&device) {
++            let choices_mb = listed.values.iter().map(|&v| v.saturating_mul(listed.unit_mb)).collect();
++            let current_mb = listed.values.contains(&listed.stored).then(|| listed.stored.saturating_mul(listed.unit_mb));
++            return VramState { choices_mb, current_mb };
++        }
++        let Some(raw) = send(&device, READ, FIXED_SETTING, 0) else { return VramState::default() };
++        if raw >= 0x8000_0000 || (raw & PRESENT_BIT) == 0 { return VramState::default(); }
++        let code = raw & !PRESENT_BIT;
++        let current_mb = if code == 0x100 {
++            Some(0)
++        } else {
++            FIXED_TABLE.iter().find(|&&(c, _)| c == code).map(|&(_, mb)| mb)
++        };
++        VramState { choices_mb: FIXED_TABLE.iter().map(|&(_, mb)| mb).collect(), current_mb }
++    }
++
++    pub(crate) fn write(megabytes: u32) -> Option<VramState> {
++        let device = open()?;
++        if let Some(listed) = read_listed(&device) {
++            let value = listed.values.iter().copied().find(|&v| v.saturating_mul(listed.unit_mb) == megabytes)?;
++            let ans = send(&device, super::WRITE, LISTED_SETTING, value)?;
++            let after = read();
++            if ans == 1 || after.current_mb == Some(megabytes) { return Some(after); }
++            return None;
++        }
++        let code = FIXED_TABLE.iter().find(|&&(_, mb)| mb == megabytes).map(|&(c, _)| c)?;
++        // Safety guard: never write 0x100 or 0x101 to the older VRAM setting.
++        if code == 0x100 || code == 0x101 { return None; }
++        let _ = set(&device, FIXED_SETTING, code);
++        let after = read();
++        (after.current_mb == Some(megabytes)).then_some(after)
++    }
++}
++
++/// Armoury Crate SE power service management (modelled on Scarlett's ArmouryCrateServices):
++/// pauses `ArmouryCrateSEService` and `ArmouryCrateControlInterface` ONLY while Aster is running,
++/// and spawns an elevated watchdog bound to Aster's PID so Armoury Crate is ALWAYS restored
++/// automatically when Aster exits, crashes, or when the user hands control back.
++pub(crate) mod armoury {
++    use std::path::{Path, PathBuf};
++    use std::time::{Duration, Instant};
++
++    const SERVICES: [&str; 2] = ["ArmouryCrateSEService", "ArmouryCrateControlInterface"];
++
++    #[repr(C)]
++    struct ServiceStatus {
++        service_type: u32,
++        current_state: u32,
++        controls_accepted: u32,
++        win32_exit_code: u32,
++        service_specific_exit_code: u32,
++        check_point: u32,
++        wait_hint: u32,
++    }
++
++    #[link(name = "advapi32")]
++    extern "system" {
++        fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> isize;
++        fn OpenServiceW(manager: isize, name: *const u16, access: u32) -> isize;
++        fn QueryServiceStatus(service: isize, status: *mut ServiceStatus) -> i32;
++        fn CloseServiceHandle(handle: isize) -> i32;
++    }
++
++    fn service_state(name: &str) -> Option<u32> {
++        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
++        unsafe {
++            let mgr = OpenSCManagerW(std::ptr::null(), std::ptr::null(), 0x0001 /* SC_MANAGER_CONNECT */);
++            if mgr == 0 { return None; }
++            let svc = OpenServiceW(mgr, wide.as_ptr(), 0x0004 /* SERVICE_QUERY_STATUS */);
++            if svc == 0 {
++                CloseServiceHandle(mgr);
++                return None;
++            }
++            let mut status = std::mem::zeroed::<ServiceStatus>();
++            let ok = QueryServiceStatus(svc, &mut status) != 0;
++            CloseServiceHandle(svc);
++            CloseServiceHandle(mgr);
++            ok.then_some(status.current_state)
++        }
++    }
++
++    /// Returns `(installed, paused)` without needing administrator rights.
++    pub(crate) fn status() -> (bool, bool) {
++        let states: Vec<Option<u32>> = SERVICES.iter().map(|name| service_state(name)).collect();
++        let installed = states.iter().any(Option::is_some);
++        if !installed { return (false, false); }
++        // 1 = SERVICE_STOPPED
++        let paused = states.iter().filter_map(|s| *s).all(|state| state == 1);
++        (true, paused)
++    }
++
++    fn flag_path(data_dir: &Path) -> PathBuf {
++        data_dir.join("armoury-restore.flag")
++    }
++
++    fn script_dir(data_dir: &Path) -> PathBuf {
++        data_dir.join("handheld-scripts")
++    }
++
++    fn run_elevated_script(script_path: &Path) -> Result<(), String> {
++        use windows_sys::Win32::UI::Shell::ShellExecuteW;
++        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
++        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
++        let file: Vec<u16> = "powershell.exe\0".encode_utf16().collect();
++        let params_str = format!(
++            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
++            script_path.to_string_lossy()
++        );
++        let params: Vec<u16> = params_str.encode_utf16().chain([0]).collect();
++        let res = unsafe {
++            ShellExecuteW(
++                std::ptr::null_mut(),
++                verb.as_ptr(),
++                file.as_ptr(),
++                params.as_ptr(),
++                std::ptr::null(),
++                SW_HIDE,
++            )
++        } as isize;
++        if res <= 32 {
++            return Err("Administrator approval was canceled or unavailable".into());
++        }
++        Ok(())
++    }
++
++    /// Pauses Armoury Crate's power services while Aster runs and starts an elevated watchdog
++    /// bound to Aster's PID that ALWAYS restores them when Aster exits or `armoury-restore.flag` is written.
++    pub(crate) fn pause(data_dir: &Path) -> Result<(), String> {
++        let (installed, paused) = status();
++        if !installed { return Err("Armoury Crate SE services are not installed on this device".into()); }
++        if paused { return Ok(()); }
++        let dir = script_dir(data_dir);
++        std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to prepare script folder: {e}"))?;
++        let flag = flag_path(data_dir);
++        let _ = std::fs::remove_file(&flag);
++        let pid = std::process::id();
++        let watchdog_path = dir.join("armoury-watchdog.ps1");
++        let pause_path = dir.join("armoury-pause.ps1");
++        let flag_ps = flag.to_string_lossy().replace('\'', "''");
++        let watchdog_ps = watchdog_path.to_string_lossy().replace('\'', "''");
++
++        let watchdog_code = format!(
++r#"$asterPid = {pid}
++$flag = '{flag_ps}'
++$services = @('ArmouryCrateSEService', 'ArmouryCrateControlInterface')
++while ($true) {{
++    if (Test-Path -LiteralPath $flag) {{ break }}
++    if (-not (Get-Process -Id $asterPid -ErrorAction SilentlyContinue)) {{ break }}
++    Start-Sleep -Milliseconds 400
++}}
++foreach ($name in $services) {{
++    $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
++    if ($svc) {{
++        Set-Service -Name $name -StartupType Automatic -ErrorAction SilentlyContinue
++        Start-Service -Name $name -ErrorAction SilentlyContinue
++    }}
++}}
++Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue
++"#
++        );
++        let pause_code = format!(
++r#"$ErrorActionPreference = 'SilentlyContinue'
++$services = @('ArmouryCrateSEService', 'ArmouryCrateControlInterface')
++$procs = @('ArmouryCrateSE', 'ArmouryCrateSE.Service', 'ArmouryCrateSE.UserSessionHelper')
++foreach ($name in $services) {{
++    $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
++    if ($svc) {{
++        Set-Service -Name $name -StartupType Disabled -ErrorAction SilentlyContinue
++        Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
++    }}
++}}
++Start-Sleep -Milliseconds 800
++foreach ($p in $procs) {{
++    Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
++}}
++Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{watchdog_ps}' -WindowStyle Hidden
++"#
++        );
++        std::fs::write(&watchdog_path, watchdog_code).map_err(|e| format!("Failed to write watchdog: {e}"))?;
++        std::fs::write(&pause_path, pause_code).map_err(|e| format!("Failed to write pause script: {e}"))?;
++        run_elevated_script(&pause_path)?;
++        let deadline = Instant::now() + Duration::from_secs(12);
++        while Instant::now() < deadline {
++            if status().1 { return Ok(()); }
++            std::thread::sleep(Duration::from_millis(250));
++        }
++        Err("Timed out waiting for Armoury Crate services to pause".into())
++    }
++
++    /// Signals the elevated watchdog to restore Armoury Crate immediately (no UAC needed).
++    /// If the watchdog is not running (e.g. after a reboot), optionally runs an elevated restore.
++    pub(crate) fn restore(data_dir: &Path, allow_uac: bool) -> Result<(), String> {
++        let (installed, paused) = status();
++        if !installed || !paused { return Ok(()); }
++        let flag = flag_path(data_dir);
++        let _ = std::fs::write(&flag, b"restore");
++        let deadline = Instant::now() + Duration::from_secs(4);
++        while Instant::now() < deadline {
++            if !status().1 { return Ok(()); }
++            std::thread::sleep(Duration::from_millis(200));
++        }
++        if !allow_uac { return Ok(()); }
++        let dir = script_dir(data_dir);
++        std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to prepare script folder: {e}"))?;
++        let restore_path = dir.join("armoury-restore.ps1");
++        let restore_code = r#"$ErrorActionPreference = 'SilentlyContinue'
++foreach ($name in @('ArmouryCrateSEService', 'ArmouryCrateControlInterface')) {
++    $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
++    if ($svc) {
++        Set-Service -Name $name -StartupType Automatic -ErrorAction SilentlyContinue
++        Start-Service -Name $name -ErrorAction SilentlyContinue
++    }
++}
++"#;
++        std::fs::write(&restore_path, restore_code).map_err(|e| format!("Failed to write restore script: {e}"))?;
++        run_elevated_script(&restore_path)?;
++        let wait = Instant::now() + Duration::from_secs(10);
++        while Instant::now() < wait {
++            if !status().1 { return Ok(()); }
++            std::thread::sleep(Duration::from_millis(250));
++        }
++        Err("Timed out waiting for Armoury Crate services to restart".into())
++    }
++}
  
  fn open() -> Option<OwnedHandle> {
      let path: Vec<u16> = r"\\.\ATKACPI".encode_utf16().chain([0]).collect();
-@@ -74,30 +405,76 @@ fn write(device: &OwnedHandle, rails: [u32; 3]) -> Option<()> {
+@@ -74,30 +710,76 @@ fn write(device: &OwnedHandle, rails: [u32; 3]) -> Option<()> {
      None
  }
  
@@ -1690,7 +2076,7 @@ index 7d482d8..8c8d272 100644
      fn ubisoft_sync_hides_only_known_progress_titles() {
          for title in ["Ubisoft Connect", "UPLAY", "Ubisoft Connect PC",
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index c1d138a..8165929 100644
+index c1d138a..25ef08c 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
 @@ -452,7 +452,7 @@ fn snapshot_inner(state: &AppState, include_covers: bool) -> Vec<Game> {
@@ -1776,7 +2162,7 @@ index c1d138a..8165929 100644
      remove_library_entry_and_snapshot(app, id, "app:").await
  }
  
-@@ -4681,9 +4723,15 @@ pub fn run() {
+@@ -4681,9 +4723,17 @@ pub fn run() {
              power_settings::power_settings_set_plan,
              power_settings::power_settings_set_boost,
              power_settings::power_settings_set_profile,
@@ -1789,6 +2175,8 @@ index c1d138a..8165929 100644
 +            handheld::handheld_set_charge_limit,
 +            handheld::handheld_set_vrr,
 +            handheld::handheld_set_fps_limit,
++            handheld::handheld_set_armoury_control,
++            handheld::handheld_set_vram,
              amd_controls::amd_controls_status,
              amd_controls::amd_controls_set,
              nvidia_controls::nvidia_controls_status,
@@ -3572,7 +3960,7 @@ index dbb566e..6371722 100644
    ];
    const properties: Item[] = [
 diff --git a/src/components/QuickSettingsControls.tsx b/src/components/QuickSettingsControls.tsx
-index bdea81c..ea54dc4 100644
+index bdea81c..65c6079 100644
 --- a/src/components/QuickSettingsControls.tsx
 +++ b/src/components/QuickSettingsControls.tsx
 @@ -34,13 +34,13 @@ import { VolumeSlider } from "./VolumeSlider";
@@ -3615,18 +4003,24 @@ index bdea81c..ea54dc4 100644
    const radeon = useRadeonControls(details || savedPins.some((id) => id.startsWith("amd:")));
    const nvidia = useNvidiaControls(details || savedPins.some((id) => id.startsWith("nvidia:")));
    const hdr = display.hdr;
-@@ -152,9 +154,9 @@ function useOptions({ quick, audio, selectAudio, selectSpatialAudio, setLevel }:
+@@ -151,10 +153,14 @@ function useOptions({ quick, audio, selectAudio, selectSpatialAudio, setLevel }:
+       { id: "speakers", label: t("Test speakers"), icon: "audioWave", kind: "action", run: () => openPage("speakers") },
      ],
      performance: [
-       ...power,
+-      ...power,
 -      ...handheld,
++      ...(handheld.length > 0 ? power.filter((c) => c.id !== "power-boost") : power),
        { id: "system", label: t("System monitor"), icon: "activity", kind: "action", run: () => openPage("system") },
      ],
-+    handheld: [...handheld],
++    handheld: [
++      ...handheld.slice(0, 2),
++      ...(handheld.length > 0 ? power.filter((c) => c.id === "power-boost") : []),
++      ...handheld.slice(2),
++    ],
      nvidia: nvidia.map((control) => control.toggle
        ? { ...control, icon: "video", kind: "toggle", checked: control.value === "1", run: () => control.select(control.value === "1" ? "0" : "1") }
        : { ...control, icon: "video", kind: "choice", detail: control.options.find(option => option.id === control.value)?.label }),
-@@ -180,7 +182,7 @@ const LISTENING = { hidden: false, defaultView: null, addEventListener() {}, rem
+@@ -180,7 +186,7 @@ const LISTENING = { hidden: false, defaultView: null, addEventListener() {}, rem
  export function useEveryControl() {
    const display = useDisplayControls(isTauri);
    const device = useDeviceControls(isTauri, true, LISTENING);
@@ -3635,7 +4029,7 @@ index bdea81c..ea54dc4 100644
    const lossless = useLosslessTiles(true);
    return { controls: [...Object.values(options).flat(), ...lossless], keep: display.finish };
  }
-@@ -385,11 +387,14 @@ function PendingPin({ face }: { face?: PinFace }) {
+@@ -385,11 +391,14 @@ function PendingPin({ face }: { face?: PinFace }) {
  
  // Read just once on the first idle Home screen. No background polling during a game.
  function PrimePins() {
@@ -3653,7 +4047,7 @@ index bdea81c..ea54dc4 100644
    return null;
  }
  
-@@ -410,19 +415,22 @@ export function QuickSettingsPrimer({ open }: { open: boolean }) {
+@@ -410,19 +419,22 @@ export function QuickSettingsPrimer({ open }: { open: boolean }) {
    return reading && !open ? <PrimePins /> : null;
  }
  
@@ -3681,7 +4075,7 @@ index bdea81c..ea54dc4 100644
    const faces = usePinFaces(pins, options);
    // Keep the first six configured slots. Extra preferences can replace a
    // missing device only if it has no remembered face.
-@@ -486,7 +494,7 @@ export function QuickSettingsPreview({ active, priority, device, openPage, openA
+@@ -486,7 +498,7 @@ export function QuickSettingsPreview({ active, priority, device, openPage, openA
      if (!id) return false;
      if (shown.filter(Boolean).length < 2) return "edge";
      setEditing(null);
@@ -3690,7 +4084,7 @@ index bdea81c..ea54dc4 100644
      setMoving(id);
    }, priority, active || !!draft);
    useHints(draft ? [["dpad", "Move"], ["x", "Confirm"], ["y", "Remove"], ["b", "Cancel"]]
-@@ -604,9 +612,9 @@ export function LosslessWidget({ back, priority }: { back: () => void; priority:
+@@ -604,9 +616,9 @@ export function LosslessWidget({ back, priority }: { back: () => void; priority:
    </section></div>;
  }
  
@@ -3702,7 +4096,7 @@ index bdea81c..ea54dc4 100644
    priority: number;
    device: QuickDevice;
    initialPage?: QuickPage | null;
-@@ -617,23 +625,29 @@ export function QuickSettingsWidget({ back, priority, device, openApp, initialPa
+@@ -617,23 +629,29 @@ export function QuickSettingsWidget({ back, priority, device, openApp, initialPa
    const [focus, setFocus] = useState("");
    const [edit, setEdit] = useState<string | null>(null);
    const [status, setStatus] = useState("");
@@ -3739,10 +4133,10 @@ index bdea81c..ea54dc4 100644
      if (control.kind === "level") setEdit(edit === control.id ? null : control.id);
      else if (control.kind === "choice") return choices.open(control);
 diff --git a/src/components/SettingsShortcutIcon.tsx b/src/components/SettingsShortcutIcon.tsx
-index cca874d..fad50af 100644
+index cca874d..9f82608 100644
 --- a/src/components/SettingsShortcutIcon.tsx
 +++ b/src/components/SettingsShortcutIcon.tsx
-@@ -159,7 +159,12 @@ const settingsIcons: Record<string, string> = {
+@@ -159,7 +159,14 @@ const settingsIcons: Record<string, string> = {
    "power-plan": "adjustments-bolt",
    "power-boost": "bolt",
    "power-downloads": "moon-off",
@@ -3750,27 +4144,31 @@ index cca874d..fad50af 100644
    "handheld:power": "gauge",
 +  "handheld:vrr": "refresh",
 +  "handheld:fps": "gauge",
++  "handheld:vram": "cpu",
 +  "handheld:sensors": "temperature",
++  "handheld:armoury": "adjustments-bolt",
 +  "handheld:gamebar": "brand-xbox",
    "handheld:charge": "shield-bolt",
    "handheld:app:": "device-gamepad-2",
    "windows-update": "download",
 diff --git a/src/handheldControls.test.mjs b/src/handheldControls.test.mjs
-index d382343..04a732e 100644
+index d382343..47e1adb 100644
 --- a/src/handheldControls.test.mjs
 +++ b/src/handheldControls.test.mjs
-@@ -25,7 +25,17 @@ test("a limit past what the device takes now stays on the slider", () => {
+@@ -25,7 +25,19 @@ test("a limit past what the device takes now stays on the slider", () => {
  test("the panel asks for nothing the native side does not have", () => {
    const native = read("../src-tauri/src/handheld.rs");
    const commands = [...source.matchAll(/invoke<[^>]+>\("(\w+)"/g)].map(match => match[1]);
 -  assert.deepEqual([...new Set(commands)].sort(), ["handheld_set_charge", "handheld_set_limit", "handheld_status"]);
 +  assert.deepEqual([...new Set(commands)].sort(), [
 +    "ally_game_bar_available",
++    "handheld_set_armoury_control",
 +    "handheld_set_charge",
 +    "handheld_set_charge_limit",
 +    "handheld_set_fps_limit",
 +    "handheld_set_limit",
 +    "handheld_set_mode",
++    "handheld_set_vram",
 +    "handheld_set_vrr",
 +    "handheld_status",
 +    "open_ally_game_bar",
@@ -3778,7 +4176,7 @@ index d382343..04a732e 100644
    const registered = read("../src-tauri/src/lib.rs");
    for (const command of commands) {
      assert.ok(native.includes(`async fn ${command}(`), command);
-@@ -33,3 +43,108 @@ test("the panel asks for nothing the native side does not have", () => {
+@@ -33,3 +45,124 @@ test("the panel asks for nothing the native side does not have", () => {
    }
    assert.ok(native.includes('"aster:handheld"') && source.includes('"aster:handheld"'));
  });
@@ -3846,6 +4244,10 @@ index d382343..04a732e 100644
 +          vrrEnabled: args?.on ?? true,
 +          fpsSupported: true,
 +          fpsLimit: args?.fps ?? 60,
++          armouryInstalled: true,
++          armouryPaused: args?.pauseArmoury ?? false,
++          vramMb: args?.megabytes ?? 8192,
++          vramChoicesMb: [0, 4096, 6144, 8192],
 +        },
 +        charge: true, power: { watts: 25, min: 7, max: 35 },
 +      } : false;
@@ -3860,7 +4262,9 @@ index d382343..04a732e 100644
 +  const vrr = tiles.find(tile => tile.id === "handheld:vrr");
 +  const fps = tiles.find(tile => tile.id === "handheld:fps");
 +  const charge = tiles.find(tile => tile.id === "handheld:charge");
++  const vram = tiles.find(tile => tile.id === "handheld:vram");
 +  const sensors = tiles.find(tile => tile.id === "handheld:sensors");
++  const armouryControl = tiles.find(tile => tile.id === "handheld:armoury");
 +  const armoury = tiles.find(tile => tile.id === "handheld:app:app:asus");
 +  assert.equal(mode?.kind, "choice");
 +  assert.equal(mode?.device, "ROG Xbox Ally X");
@@ -3871,19 +4275,29 @@ index d382343..04a732e 100644
 +  assert.equal(vrr?.checked, true);
 +  assert.equal(fps?.kind, "choice");
 +  assert.equal(fps?.value, "60");
++  assert.equal(vram?.kind, "choice");
++  assert.equal(vram?.value, "8192");
++  assert.match(vram?.detail, /8 GB.*Restart/i);
 +  assert.equal(charge?.kind, "choice");
 +  assert.equal(charge?.value, "80");
 +  assert.match(charge?.detail, /80%.*60%.*50 min/);
 +  assert.match(sensors?.detail, /CPU 62°C.*GPU 58°C.*3400 RPM/);
++  assert.equal(armouryControl?.kind, "toggle");
++  assert.equal(armouryControl?.checked, false);
++  assert.match(armouryControl?.detail, /auto-restores on exit/i);
 +  mode.select("2");
 +  vrr.run();
 +  fps.select("40");
++  vram.select("6144");
 +  charge.select("60");
++  armouryControl.run();
 +  await Promise.resolve();
 +  assert.ok(calls.some(([cmd, args]) => cmd === "handheld_set_mode" && args?.mode === 2));
 +  assert.ok(calls.some(([cmd, args]) => cmd === "handheld_set_vrr" && args?.on === false));
 +  assert.ok(calls.some(([cmd, args]) => cmd === "handheld_set_fps_limit" && args?.fps === 40));
++  assert.ok(calls.some(([cmd, args]) => cmd === "handheld_set_vram" && args?.megabytes === 6144));
 +  assert.ok(calls.some(([cmd, args]) => cmd === "handheld_set_charge_limit" && args?.percent === 60));
++  assert.ok(calls.some(([cmd, args]) => cmd === "handheld_set_armoury_control" && args?.pauseArmoury === true));
 +  armoury.run();
 +  assert.deepEqual(opened, ["app:asus"]);
 +});
@@ -3935,10 +4349,10 @@ index 1a329c9..ee33f7e 100644
  }
 -
 diff --git a/src/useHandheldControls.ts b/src/useHandheldControls.ts
-index 6d49228..563ad54 100644
+index 6d49228..8a3ffe7 100644
 --- a/src/useHandheldControls.ts
 +++ b/src/useHandheldControls.ts
-@@ -9,13 +9,52 @@ import { toast, useStore } from "./store";
+@@ -9,13 +9,61 @@ import { toast, useStore } from "./store";
  import type { Game } from "./types";
  
  type Power = { min: number; max: number; watts: number | null };
@@ -3960,6 +4374,10 @@ index 6d49228..563ad54 100644
 +  vrrEnabled?: boolean;
 +  fpsSupported?: boolean;
 +  fpsLimit?: number;
++  armouryInstalled?: boolean;
++  armouryPaused?: boolean;
++  vramMb?: number | null;
++  vramChoicesMb?: number[];
 +};
 +type Status = { ally?: Ally | null; power: Power | null; charge: boolean | null };
 +type HandheldControl = { id: string; label: string; icon: string; detail?: string; device?: string } & (
@@ -3977,6 +4395,11 @@ index 6d49228..563ad54 100644
 +
 +const FPS_CAP_PRESETS = [0, 30, 40, 45, 60, 90, 120] as const;
 +
++function formatVram(mb: number) {
++  if (mb === 0) return "Auto";
++  return mb % 1024 === 0 ? `${mb / 1024} GB` : `${(mb / 1024).toFixed(1)} GB`;
++}
++
 +function allyModeLabel(mode: number | null | undefined) {
 +  return mode === 2 ? "Silent" : mode === 0 ? "Performance" : mode === 1 ? "Turbo" : mode === 3 ? "Windows" : mode === 4 ? "Manual" : "ASUS";
 +}
@@ -3993,7 +4416,7 @@ index 6d49228..563ad54 100644
  // Position 0 is «Automatic», the maker's own limits; then one watt each, from the least the device takes.
  export function wattsAt(min: number, position: number) {
    return position > 0 ? min + position - 1 : null;
-@@ -30,7 +69,7 @@ export const isHandheldControl = (id: string) => id.startsWith("handheld:");
+@@ -30,7 +78,7 @@ export const isHandheldControl = (id: string) => id.startsWith("handheld:");
  let absent = false;
  
  /** The power limit and the battery protection of a handheld PC, and its maker's own programs. Empty anywhere else. */
@@ -4002,20 +4425,22 @@ index 6d49228..563ad54 100644
    const games = useStore((state) => state.games);
    const [status, setStatus] = useState<Status | null>(null);
    const [draft, setDraft] = useState<number | null>(null);
-@@ -41,8 +80,11 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -41,8 +89,13 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
    const live = useRef(false);
    const generation = useRef(0);
  
 +  const switchingMode = useRef(false);
 +  const togglingVrr = useRef(false);
 +  const settingFps = useRef(false);
++  const togglingArmoury = useRef(false);
++  const settingVram = useRef(false);
    const load = () => {
 -    if (writing.current || charging.current || wanted.current) return;
-+    if (writing.current || charging.current || switchingMode.current || togglingVrr.current || settingFps.current || wanted.current) return;
++    if (writing.current || charging.current || switchingMode.current || togglingVrr.current || settingFps.current || togglingArmoury.current || settingVram.current || wanted.current) return;
      const request = ++generation.current;
      void invoke<Status | null>("handheld_status").then((next) => {
        if (next === null) absent = true;
-@@ -86,17 +128,62 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -86,17 +139,62 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
      let stop: (() => void) | undefined;
      // The charger, another program or the other panel changed it.
      void listen("aster:handheld", load).then((off) => { if (live.current) stop = off; else off(); }, () => {});
@@ -4078,7 +4503,7 @@ index 6d49228..563ad54 100644
    const power = status?.power;
    if (power) {
      const max = power.max - power.min + 1;
-@@ -114,8 +201,74 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -114,8 +212,98 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
        scale: { max, step: 1, text: (position) => { const watts = wattsAt(power.min, position); return watts === null ? t("Automatic") : `${watts} W`; } },
        adjust: (direction) => set((wanted.current?.position ?? positionOf(power)) + direction) });
    }
@@ -4123,6 +4548,30 @@ index 6d49228..563ad54 100644
 +      },
 +    });
 +  }
++  if (ally?.vramChoicesMb && ally.vramChoicesMb.length >= 2) {
++    const currentMb = ally.vramMb ?? null;
++    controls.push({
++      id: "handheld:vram",
++      label: "GPU memory (VRAM)",
++      icon: "video",
++      kind: "choice",
++      value: currentMb !== null ? String(currentMb) : "",
++      detail: currentMb !== null ? `${formatVram(currentMb)} · Restart to apply` : "Restart to apply",
++      options: ally.vramChoicesMb.map((mb) => ({ id: String(mb), label: formatVram(mb) })),
++      select: (id) => {
++        const megabytes = Number(id);
++        if (!Number.isInteger(megabytes) || megabytes < 0 || settingVram.current) return;
++        settingVram.current = true;
++        generation.current++;
++        void invoke<Status>("handheld_set_vram", { megabytes })
++          .then((next) => {
++            if (live.current) setStatus(next);
++            toast(`GPU memory set to ${formatVram(megabytes)} — restart to apply`);
++          }, (error) => toast(errorText(error), "warn"))
++          .finally(() => { settingVram.current = false; });
++      },
++    });
++  }
    const charge = status?.charge;
 -  if (charge != null) {
 +  if (ally) {
@@ -4154,7 +4603,7 @@ index 6d49228..563ad54 100644
      controls.push({ id: "handheld:charge", label: t("Protect the battery"), icon: "battery", kind: "toggle", checked: charge, run: () => {
        if (charging.current) return;
        charging.current = true;
-@@ -125,6 +278,27 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -125,6 +313,54 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
          .finally(() => { charging.current = false; });
      } });
    }
@@ -4171,6 +4620,33 @@ index 6d49228..563ad54 100644
 +      kind: "action",
 +      detail: sensorDetail,
 +      run: () => openSystem ? openSystem() : load(),
++    });
++  }
++  if (ally?.armouryInstalled) {
++    const paused = !!ally.armouryPaused;
++    controls.push({
++      id: "handheld:armoury",
++      label: "Aster power control",
++      icon: "shield-bolt",
++      kind: "toggle",
++      checked: paused,
++      detail: paused
++        ? "Active · Armoury Crate auto-restores on exit"
++        : "Armoury Crate active · auto-restores on exit",
++      run: () => {
++        if (togglingArmoury.current) return;
++        togglingArmoury.current = true;
++        generation.current++;
++        const nextPause = !paused;
++        void invoke<Status>("handheld_set_armoury_control", { pauseArmoury: nextPause })
++          .then((next) => {
++            if (live.current) setStatus(next);
++            toast(nextPause
++              ? "Aster power control active — Armoury Crate automatically resumes when Aster closes"
++              : "Control handed back to Armoury Crate");
++          }, (error) => toast(errorText(error), "warn"))
++          .finally(() => { togglingArmoury.current = false; });
++      },
 +    });
 +  }
 +  if (gameBar) {
