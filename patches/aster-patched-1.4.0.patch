@@ -336,7 +336,7 @@ index 300cc6c..f13d7fb 100644
          if !dashboard && crate::launcher::xbox_game_bar(app, foreground) {
              if crate::app_controller::open_game_bar(foreground) { return; }
 diff --git a/src-tauri/src/handheld.rs b/src-tauri/src/handheld.rs
-index 5bcc9e6..03469f0 100644
+index 5bcc9e6..193b08e 100644
 --- a/src-tauri/src/handheld.rs
 +++ b/src-tauri/src/handheld.rs
 @@ -17,10 +17,33 @@ impl Limits {
@@ -573,7 +573,7 @@ index 5bcc9e6..03469f0 100644
      pub(crate) fn start(_: &tauri::AppHandle) {}
      pub(crate) fn leave(_: &std::path::Path) {}
      pub(crate) fn stop() {}
-@@ -192,6 +331,10 @@ mod power {
+@@ -192,9 +331,13 @@ mod power {
          /// The player's choice; empty is «Automatic».
          chosen: Option<u32>,
          applied: Option<Applied>,
@@ -583,7 +583,11 @@ index 5bcc9e6..03469f0 100644
 +        charge_limit: Option<u32>,
      }
  
-     struct Work { app: AppHandle, file: PathBuf, board: Board, note: Note }
+-    struct Work { app: AppHandle, file: PathBuf, board: Board, note: Note }
++    struct Work { app: AppHandle, file: PathBuf, board: Board, note: Note, enforced_mode: Option<u32> }
+ 
+     static WORK: Mutex<Option<Work>> = Mutex::new(None);
+     /// One more at each change: a check left waiting by an earlier one is dropped.
 @@ -213,7 +356,7 @@ mod power {
  
      fn device(board: Board, order: Order, patience: Duration) -> Option<Reading> {
@@ -616,7 +620,74 @@ index 5bcc9e6..03469f0 100644
              }
          }
      }
-@@ -405,7 +550,7 @@ mod power {
+@@ -390,7 +535,65 @@ mod power {
+                 if CHANGE.load(Ordering::Acquire) != change { return; }
+                 let Some(work) = guard.as_mut() else { return };
+                 let Some(now) = device(work.board, Order::Read, PATIENCE) else { continue };
+-                if work.step_aside(&now) { return announce(&work.app); }
++                if work.step_aside(&now) {
++                    let app = work.app.clone();
++                    drop(guard);
++                    return announce(&app);
++                }
++            }
++        });
++    }
++
++    /// Scarlett-style 5-second enforcement loop for ASUS ROG Ally: keeps Aster's chosen
++    /// Operating Mode or custom TDP from drifting under Armoury Crate, while yielding cleanly
++    /// if the user explicitly switches Operating Mode inside Armoury Crate SE.
++    fn start_ally_enforcer() {
++        let change = CHANGE.fetch_add(1, Ordering::AcqRel) + 1;
++        let _ = std::thread::Builder::new().name("handheld-enforce".into()).spawn(move || {
++            loop {
++                std::thread::sleep(Duration::from_secs(5));
++                if CHANGE.load(Ordering::Acquire) != change { return; }
++                let mut guard = lock();
++                if CHANGE.load(Ordering::Acquire) != change { return; }
++                let Some(work) = guard.as_mut() else { return };
++                let Board::Asus(limits, boost, spec) = work.board else { return };
++                let plugged = on_charger();
++                let target = if let Some(watts) = work.note.applied.and(work.note.chosen) {
++                    // Custom TDP active: check if user switched Armoury Crate to a different mode.
++                    if let Some(expected) = work.enforced_mode {
++                        if let Some(actual) = asus::active_mode() {
++                            if actual != expected {
++                                work.enforced_mode = None;
++                                work.note.applied = None;
++                                work.note.chosen = None;
++                                work.save();
++                                let app = work.app.clone();
++                                drop(guard);
++                                crate::log::info("handheld: Armoury Crate changed operating mode, yielding custom TDP");
++                                announce(&app);
++                                return;
++                            }
++                        }
++                    }
++                    watts
++                } else if let Some(mode) = work.enforced_mode {
++                    // Operating mode active: if Armoury Crate switched to a different mode, yield so Aster reflects it.
++                    if let Some(actual) = asus::active_mode() {
++                        if actual != mode {
++                            work.enforced_mode = None;
++                            let app = work.app.clone();
++                            drop(guard);
++                            crate::log::info(&format!("handheld: Armoury Crate switched to mode {actual}, syncing Aster"));
++                            announce(&app);
++                            return;
++                        }
++                    }
++                    spec.watts_for_mode(mode, plugged)
++                } else {
++                    return;
++                };
++                drop(guard);
++                let _ = asus::enforce_watts(limits, boost, target);
+             }
+         });
+     }
+@@ -405,7 +608,7 @@ mod power {
          static NOTED: AtomicBool = AtomicBool::new(false);
          if !NOTED.swap(true, Ordering::AcqRel) { crate::log::info(&format!("handheld: the device answers {now:?}")); }
          // A device that did not answer has no rows this time; the next opening asks again.
@@ -625,7 +696,22 @@ index 5bcc9e6..03469f0 100644
          work.step_aside(&now);
          Some(work.status(&now))
      }
-@@ -437,16 +582,85 @@ mod power {
+@@ -429,24 +632,101 @@ mod power {
+             work.note.chosen = earlier.filter(|_| work.note.applied.is_some_and(|applied| applied.written.is_some()));
+             work.save();
+         }
++        let is_asus = matches!(work.board, Board::Asus(..));
++        if let Board::Asus(_, _, spec) = work.board {
++            work.enforced_mode = watts.map(|w| if w <= spec.silent { 2 } else if w <= spec.performance { 0 } else { 1 });
++        }
+         let status = now.map(|now| work.status(&now));
+         let app = work.app.clone();
+         drop(guard);
+-        if status.is_some() && watts.is_some() { look_again(); }
++        if status.is_some() && watts.is_some() {
++            if is_asus { start_ally_enforcer(); } else { look_again(); }
++        }
+         announce(&app);
          status
      }
  
@@ -637,11 +723,13 @@ index 5bcc9e6..03469f0 100644
 +        let now = device(work.board, Order::Mode(mode), PATIENCE)?;
 +        work.note.applied = None;
 +        work.note.chosen = None;
++        work.enforced_mode = Some(mode);
 +        work.save();
 +        crate::log::info(&format!("handheld: operating mode set to {mode}"));
 +        let status = work.status(&now);
 +        let app = work.app.clone();
 +        drop(guard);
++        start_ally_enforcer();
 +        announce(&app);
 +        Some(status)
 +    }
@@ -656,13 +744,14 @@ index 5bcc9e6..03469f0 100644
 +            work.note.charge_limit = Some(if on { 80 } else { 100 });
 +            work.save();
 +        }
-+        let status = now.map(|now| work.status(&now));
+         let status = now.map(|now| work.status(&now));
+-        announce(&work.app);
 +        let app = work.app.clone();
 +        drop(guard);
 +        announce(&app);
-+        status
-+    }
-+
+         status
+     }
+ 
 +    pub(super) fn set_charge_limit(percent: u32) -> Option<Status> {
 +        if !matches!(percent, 60 | 80 | 100) { return None; }
 +        let mut guard = lock();
@@ -675,14 +764,13 @@ index 5bcc9e6..03469f0 100644
 +            work.note.charge = Some(percent < 100);
 +            work.save();
 +        }
-         let status = now.map(|now| work.status(&now));
--        announce(&work.app);
++        let status = now.map(|now| work.status(&now));
 +        let app = work.app.clone();
 +        drop(guard);
 +        announce(&app);
-         status
-     }
- 
++        status
++    }
++
 +    pub(super) fn set_vrr(on: bool) -> Option<Status> {
 +        let guard = lock();
 +        let work = guard.as_ref()?;
@@ -712,7 +800,53 @@ index 5bcc9e6..03469f0 100644
      /// The player's limit again: at the start, after a sleep, with the charger plugged or unplugged. True when there is
      /// nothing left to do.
      fn resume(why: &str) -> bool {
-@@ -648,7 +862,7 @@ mod tests {
+@@ -485,7 +765,7 @@ mod power {
+             Err(error) => return crate::log::warn(&format!("handheld: the power limit written down cannot be read, left alone this time ({error})")),
+         };
+         let waiting = note.chosen.is_some() || note.applied.is_some();
+-        *lock() = Some(Work { app: app.clone(), file, board, note });
++        *lock() = Some(Work { app: app.clone(), file, board, note, enforced_mode: None });
+         follow_charger();
+         if waiting { resume_later(Duration::ZERO, "Aster started"); }
+     }
+@@ -512,7 +792,10 @@ mod power {
+     pub(crate) fn sleeping() {
+         if !matches!(board(), Some(Board::Asus(..))) { return; }
+         CHANGE.fetch_add(1, Ordering::AcqRel);
+-        if let Some(work) = lock().as_mut() { work.give_back("the PC is going to sleep", PATIENCE); }
++        if let Some(work) = lock().as_mut() {
++            work.enforced_mode = None;
++            work.give_back("the PC is going to sleep", PATIENCE);
++        }
+     }
+ 
+     pub(crate) fn woke() {
+@@ -540,9 +823,21 @@ mod power {
+             let charger = on_charger();
+             if CHARGER.swap(charger, Ordering::AcqRel) == charger { return; }
+             *last() = None;
+-            let guard = lock();
+-            let Some(work) = guard.as_ref() else { return };
+-            if work.note.applied.is_none() { return announce(&work.app); }
++            let mut guard = lock();
++            let Some(work) = guard.as_mut() else { return };
++            if let (None, Some(mode)) = (work.note.applied, work.enforced_mode) {
++                let board = work.board;
++                let app = work.app.clone();
++                drop(guard);
++                let _ = device(board, Order::Mode(mode), PATIENCE);
++                start_ally_enforcer();
++                return announce(&app);
++            }
++            if work.note.applied.is_none() {
++                let app = work.app.clone();
++                drop(guard);
++                return announce(&app);
++            }
+             drop(guard);
+             resume(if charger { "the charger was plugged in" } else { "the charger was unplugged" });
+         });
+@@ -648,7 +943,7 @@ mod tests {
              ("LENOVO", "83DE", "LENOVO", "LNVNB161216"), ("ZOTAC", "ZBOX-EN374070C", "ZOTAC", "ZBOX"), ("", "", "", "")] {
              assert_eq!(board_of(maker, product, board_maker, board), None, "{product}");
          }
@@ -721,7 +855,7 @@ index 5bcc9e6..03469f0 100644
          assert_eq!(watts("RC71L"), Some((Limits { min: 7, battery: 25, charger: 30 }, [15, 15])));
          assert_eq!(watts("RC72LA"), watts("RC71L"));
          assert_eq!(watts("RC73XA"), Some((Limits { min: 7, battery: 25, charger: 35 }, [14, 19])));
-@@ -668,7 +882,7 @@ mod tests {
+@@ -668,7 +963,7 @@ mod tests {
      #[test]
      fn the_range_of_every_model_makes_sense() {
          for (maker, product, board) in [("ASUS", "", "RC71L"), ("ASUS", "", "RC72LA"), ("ASUS", "", "RC73XA"), ("ASUS", "", "RC73YA"), ("LENOVO", "83E1", ""), ("LENOVO", "83L3", ""), ("LENOVO", "83N0", "")] {
@@ -731,7 +865,7 @@ index 5bcc9e6..03469f0 100644
          }
      }
 diff --git a/src-tauri/src/handheld_asus.rs b/src-tauri/src/handheld_asus.rs
-index 6430a71..6ba1eda 100644
+index 6430a71..db7c616 100644
 --- a/src-tauri/src/handheld_asus.rs
 +++ b/src-tauri/src/handheld_asus.rs
 @@ -3,13 +3,17 @@
@@ -1088,7 +1222,7 @@ index 6430a71..6ba1eda 100644
  
  fn open() -> Option<OwnedHandle> {
      let path: Vec<u16> = r"\\.\ATKACPI".encode_utf16().chain([0]).collect();
-@@ -74,30 +405,63 @@ fn write(device: &OwnedHandle, rails: [u32; 3]) -> Option<()> {
+@@ -74,30 +405,76 @@ fn write(device: &OwnedHandle, rails: [u32; 3]) -> Option<()> {
      None
  }
  
@@ -1099,6 +1233,19 @@ index 6430a71..6ba1eda 100644
 +        return write(device, rails(7, boost));
 +    }
 +    None
++}
++
++pub(crate) fn active_mode() -> Option<u32> {
++    active_armoury_mode()
++}
++
++/// Lightweight 5-second enforcement write (matching Scarlett's `AllyPower.Enforce`):
++/// re-writes the three ATKACPI wattage rails without re-switching the power plan so
++/// `ArmouryCrateSEService` cannot silently drift the TDP back.
++pub(crate) fn enforce_watts(limits: Limits, boost: [u32; 2], watts: u32) -> bool {
++    let Some(device) = open() else { return false };
++    let clamped = watts.clamp(limits.min, limits.top());
++    write_with_floor(&device, clamped, boost).is_some()
 +}
 +
 +pub(crate) fn perform(limits: Limits, boost: [u32; 2], spec: AllySpec, order: Order) -> Option<Reading> {
