@@ -151,7 +151,7 @@ index 58cd97c..5c79b31 100644
      tauri::async_runtime::spawn_blocking(move || open(&app, &game, false)).await.map_err(|error| error.to_string())?
  }
 diff --git a/src-tauri/src/guide.rs b/src-tauri/src/guide.rs
-index 300cc6c..5785f14 100644
+index 300cc6c..f13d7fb 100644
 --- a/src-tauri/src/guide.rs
 +++ b/src-tauri/src/guide.rs
 @@ -22,6 +22,23 @@ static PAD_CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -189,18 +189,20 @@ index 300cc6c..5785f14 100644
                      crate::panel_hold::voice_yields();
                      let handle = app.clone();
                      let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis());
-@@ -3279,6 +3298,10 @@ mod native {
+@@ -3279,6 +3298,12 @@ mod native {
  
      #[test]
      fn shift_tab_is_taken_whole_and_asks_once() {
 +        assert!(is_task_view_class_and_title("MultitaskingViewFrame", ""));
 +        assert!(is_task_view_class_and_title("XamlExplorerHostIslandWindow", "Task View"));
++        assert!(is_task_view_class_and_title("Windows.UI.Core.CoreWindow", "Task View"));
++        assert!(!is_task_view_class_and_title("Windows.UI.Core.CoreWindow", "Start"));
 +        assert!(!is_task_view_class_and_title("XamlExplorerHostIslandWindow", "Start"));
 +        assert!(!is_task_view_class_and_title("Shell_TrayWnd", ""));
          let mut held = None;
          // Tab alone, and Alt+Shift+Tab, stay with the game and with Windows.
          assert_eq!(panel_key_edge(&mut held, true, false, false), (false, false));
-@@ -3300,8 +3323,11 @@ mod native {
+@@ -3300,8 +3325,11 @@ mod native {
          use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, KBDLLHOOKSTRUCT, PostThreadMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
          thread_local!(static HELD: std::cell::Cell<(Option<bool>, u32)> = const { std::cell::Cell::new((None, 0)) });
          if code == 0 && (*(lparam as *const KBDLLHOOKSTRUCT)).vkCode == 0x09 {
@@ -213,7 +215,7 @@ index 300cc6c..5785f14 100644
              let (mut held, last) = HELD.get();
              // Windows repeats a held key within a second: after longer, its release was missed.
              if down && time.wrapping_sub(last) > 1200 { held = None; }
-@@ -4272,9 +4298,81 @@ mod native {
+@@ -4272,9 +4300,91 @@ mod native {
  
      // Steam also receives the physical button. A passive Steam window may activate
      // between button down and button up, or just after the panel becomes visible.
@@ -221,6 +223,8 @@ index 300cc6c..5785f14 100644
 +        class_name.eq_ignore_ascii_case("MultitaskingViewFrame")
 +            || (class_name.eq_ignore_ascii_case("XamlExplorerHostIslandWindow")
 +                && (title.trim().is_empty() || title.to_ascii_lowercase().contains("task view")))
++            || (class_name.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
++                && title.to_ascii_lowercase().contains("task view"))
 +    }
 +
 +    fn is_task_view_window(hwnd: HWND) -> bool {
@@ -253,17 +257,22 @@ index 300cc6c..5785f14 100644
 +    /// (bypassing our keyboard hook), dismiss it with Escape and refocus Aster's Task View
 +    /// without toggling it closed back to Aster Home.
 +    fn guard_task_view_after_hold(app: AppHandle) {
++        use std::sync::atomic::{AtomicU64, Ordering};
++        static TASK_VIEW_GUARD_GEN: AtomicU64 = AtomicU64::new(0);
 +        if !matches!(crate::handheld::board(), Some(crate::handheld::Board::Asus(..))) { return; }
 +        super::mark_guide_hold(2200);
++        let gen = TASK_VIEW_GUARD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
 +        let _ = std::thread::Builder::new().name("task-view-guard".into()).spawn(move || {
 +            let deadline = Instant::now() + Duration::from_millis(2200);
-+            while Instant::now() < deadline {
++            while Instant::now() < deadline && TASK_VIEW_GUARD_GEN.load(Ordering::Acquire) == gen {
 +                let front = unsafe { GetForegroundWindow() };
 +                if is_task_view_window(front) {
++                    if TASK_VIEW_GUARD_GEN.load(Ordering::Acquire) != gen { return; }
 +                    if unsafe { GetForegroundWindow() == front } {
 +                        dismiss_task_view_key();
 +                    }
 +                    std::thread::sleep(Duration::from_millis(90));
++                    if TASK_VIEW_GUARD_GEN.load(Ordering::Acquire) != gen { return; }
 +                    let handle = app.clone();
 +                    let _ = app.run_on_main_thread(move || {
 +                        let already_dashboard = PRESENTATION.lock().unwrap().is_some_and(|p| p.dashboard);
@@ -271,7 +280,10 @@ index 300cc6c..5785f14 100644
 +                            if let Some(window) = handle.get_window("main") {
 +                                crate::launcher::to_front(&handle);
 +                                if let Ok(hwnd) = window.hwnd() {
-+                                    unsafe { SetForegroundWindow(hwnd.0); }
++                                    let current_front = unsafe { GetForegroundWindow() };
++                                    if unsafe { SetForegroundWindow(hwnd.0) == 0 && GetForegroundWindow() != hwnd.0 } {
++                                        let _ = focus_from_guide_gesture(hwnd.0, current_front);
++                                    }
 +                                }
 +                            }
 +                            crate::log::info("Home held: dismissed Windows Task View and refocused Aster dashboard");
@@ -296,7 +308,7 @@ index 300cc6c..5785f14 100644
          };
          let front = unsafe { GetForegroundWindow() };
          let conflict = steam_took_home(app, origin, front);
-@@ -4284,8 +4382,12 @@ mod native {
+@@ -4284,8 +4394,12 @@ mod native {
              let restored = unsafe { SetForegroundWindow(original) != 0 || GetForegroundWindow() == original }
                  || (is_main_window(app, original) && focus_from_guide_gesture(original, front));
              crate::log::info(&format!("Home Steam activation before panel: restored={restored}"));
@@ -309,7 +321,7 @@ index 300cc6c..5785f14 100644
          super::steam_home::check(app, origin.game, conflict);
  
          // Windows may refuse to activate the game before Aster owns the
-@@ -4398,7 +4500,12 @@ mod native {
+@@ -4398,7 +4512,12 @@ mod native {
                  return;
              }
          }
@@ -324,10 +336,10 @@ index 300cc6c..5785f14 100644
          if !dashboard && crate::launcher::xbox_game_bar(app, foreground) {
              if crate::app_controller::open_game_bar(foreground) { return; }
 diff --git a/src-tauri/src/handheld.rs b/src-tauri/src/handheld.rs
-index 5bcc9e6..204762e 100644
+index 5bcc9e6..480c738 100644
 --- a/src-tauri/src/handheld.rs
 +++ b/src-tauri/src/handheld.rs
-@@ -121,16 +121,55 @@ pub(crate) fn maker_app(name: &str) -> bool { board().is_some() && named_as_make
+@@ -121,16 +121,71 @@ pub(crate) fn maker_app(name: &str) -> bool { board().is_some() && named_as_make
  pub(crate) struct Power { min: u32, max: u32, watts: Option<u32> }
  
  #[derive(Serialize)]
@@ -368,10 +380,26 @@ index 5bcc9e6..204762e 100644
 +pub(crate) async fn open_ally_game_bar() -> Result<(), String> {
 +    #[cfg(windows)]
 +    if ally_game_bar_available().await {
-+        let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-+        if !foreground.is_null() && crate::app_controller::open_game_bar(foreground) {
-+            return Ok(());
-+        }
++        let sent = tauri::async_runtime::spawn_blocking(|| {
++            use std::time::{Duration, Instant};
++            use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
++            // Control Center's `leave(...)` may still be handing focus back to the game or desktop.
++            let deadline = Instant::now() + Duration::from_millis(250);
++            for _ in 0..3 {
++                let mut foreground = unsafe { GetForegroundWindow() };
++                while foreground.is_null() && Instant::now() < deadline {
++                    std::thread::sleep(Duration::from_millis(30));
++                    foreground = unsafe { GetForegroundWindow() };
++                }
++                if !foreground.is_null() && crate::app_controller::open_game_bar(foreground) {
++                    return true;
++                }
++                if Instant::now() >= deadline { break; }
++                std::thread::sleep(Duration::from_millis(40));
++            }
++            false
++        }).await.unwrap_or(false);
++        if sent { return Ok(()); }
 +    }
 +    Err("Could not send Win + G to open Xbox Game Bar".into())
 +}
@@ -385,7 +413,7 @@ index 5bcc9e6..204762e 100644
  }
  
  /// No watts: the maker's own limits again.
-@@ -139,6 +178,11 @@ pub(crate) async fn handheld_set_limit(watts: Option<u32>) -> Result<Status, Str
+@@ -139,6 +194,11 @@ pub(crate) async fn handheld_set_limit(watts: Option<u32>) -> Result<Status, Str
      tauri::async_runtime::spawn_blocking(move || power::set_limit(watts)).await.ok().flatten().ok_or_else(|| REFUSED.into())
  }
  
@@ -397,7 +425,7 @@ index 5bcc9e6..204762e 100644
  #[tauri::command]
  pub(crate) async fn handheld_set_charge(on: bool) -> Result<Status, String> {
      tauri::async_runtime::spawn_blocking(move || power::set_charge(on)).await.ok().flatten().ok_or_else(|| CHARGE_REFUSED.into())
-@@ -152,6 +196,7 @@ mod power {
+@@ -152,6 +212,7 @@ mod power {
      pub(super) fn here() -> bool { false }
      pub(super) fn status() -> Option<Status> { None }
      pub(super) fn set_limit(_: Option<u32>) -> Option<Status> { None }
@@ -405,7 +433,7 @@ index 5bcc9e6..204762e 100644
      pub(super) fn set_charge(_: bool) -> Option<Status> { None }
      pub(crate) fn start(_: &tauri::AppHandle) {}
      pub(crate) fn leave(_: &std::path::Path) {}
-@@ -192,6 +237,8 @@ mod power {
+@@ -192,6 +253,8 @@ mod power {
          /// The player's choice; empty is «Automatic».
          chosen: Option<u32>,
          applied: Option<Applied>,
@@ -414,7 +442,7 @@ index 5bcc9e6..204762e 100644
      }
  
      struct Work { app: AppHandle, file: PathBuf, board: Board, note: Note }
-@@ -299,7 +346,7 @@ mod power {
+@@ -299,7 +362,7 @@ mod power {
      impl Work {
          /// On the disk before the device is told, also if the power goes a moment later.
          fn save(&self) -> bool {
@@ -423,7 +451,7 @@ index 5bcc9e6..204762e 100644
                  match std::fs::remove_file(&self.file) {
                      Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                      _ => Ok(()),
-@@ -369,10 +416,12 @@ mod power {
+@@ -369,10 +432,12 @@ mod power {
          }
  
          fn status(&self, now: &Reading) -> Status {
@@ -437,7 +465,7 @@ index 5bcc9e6..204762e 100644
              }
          }
      }
-@@ -405,7 +454,7 @@ mod power {
+@@ -405,7 +470,7 @@ mod power {
          static NOTED: AtomicBool = AtomicBool::new(false);
          if !NOTED.swap(true, Ordering::AcqRel) { crate::log::info(&format!("handheld: the device answers {now:?}")); }
          // A device that did not answer has no rows this time; the next opening asks again.
@@ -446,7 +474,7 @@ index 5bcc9e6..204762e 100644
          work.step_aside(&now);
          Some(work.status(&now))
      }
-@@ -437,11 +486,32 @@ mod power {
+@@ -437,13 +502,36 @@ mod power {
          status
      }
  
@@ -477,10 +505,15 @@ index 5bcc9e6..204762e 100644
 +            work.save();
 +        }
          let status = now.map(|now| work.status(&now));
-         announce(&work.app);
+-        announce(&work.app);
++        let app = work.app.clone();
++        drop(guard);
++        announce(&app);
          status
+     }
+ 
 diff --git a/src-tauri/src/handheld_asus.rs b/src-tauri/src/handheld_asus.rs
-index 6430a71..bbab009 100644
+index 6430a71..c6517cf 100644
 --- a/src-tauri/src/handheld_asus.rs
 +++ b/src-tauri/src/handheld_asus.rs
 @@ -18,6 +18,8 @@ const WRITE: u32 = 0x5356_4544;
@@ -492,9 +525,14 @@ index 6430a71..bbab009 100644
  
  fn open() -> Option<OwnedHandle> {
      let path: Vec<u16> = r"\\.\ATKACPI".encode_utf16().chain([0]).collect();
-@@ -91,13 +93,15 @@ pub(crate) fn perform(limits: Limits, boost: [u32; 2], order: Order) -> Option<R
+@@ -89,15 +91,19 @@ pub(crate) fn perform(limits: Limits, boost: [u32; 2], order: Order) -> Option<R
+                 set(&device, PROFILE, if mode == 0 { 2 } else { 0 })?;
+                 std::thread::sleep(Duration::from_millis(200));
              }
-             set(&device, PROFILE, mode)?
+-            set(&device, PROFILE, mode)?
++            set(&device, PROFILE, mode)?;
++            // Let the ASUS EC settle the new operating mode's wattage rails before reading back.
++            std::thread::sleep(Duration::from_millis(150));
          }
 -        // Aster never drives the charge of an Ally: nothing says what the device has now.
 -        Order::Charge(_) => return None,
@@ -2757,7 +2795,7 @@ index dbb566e..6371722 100644
    ];
    const properties: Item[] = [
 diff --git a/src/components/QuickSettingsControls.tsx b/src/components/QuickSettingsControls.tsx
-index bdea81c..b9c7f6f 100644
+index bdea81c..1b53fa3 100644
 --- a/src/components/QuickSettingsControls.tsx
 +++ b/src/components/QuickSettingsControls.tsx
 @@ -56,6 +56,7 @@ declare module "../types" {
@@ -2793,16 +2831,25 @@ index bdea81c..b9c7f6f 100644
    const lossless = useLosslessTiles(true);
    return { controls: [...Object.values(options).flat(), ...lossless], keep: display.finish };
  }
-@@ -388,7 +390,7 @@ function PrimePins() {
+@@ -385,11 +387,14 @@ function PendingPin({ face }: { face?: PinFace }) {
+ 
+ // Read just once on the first idle Home screen. No background polling during a game.
+ function PrimePins() {
++  const stored = useStore((state) => state.settings?.aster?.quickPins);
    const saved = usePins();
-   const display = useDisplayControls(saved.some(id => displayPins.has(id)));
+-  const display = useDisplayControls(saved.some(id => displayPins.has(id)));
++  const display = useDisplayControls(!stored || saved.some(id => displayPins.has(id)));
    const device = useDeviceControls(true, saved.some(id => ["audio-output", "audio-input", "microphone", "spatial-audio"].includes(id)));
 -  const options = Object.values(useOptions(device, () => {}, () => {}, display)).flat();
+-  usePinFaces(saved, options);
 +  const options = Object.values(useOptions(device, () => {}, () => {}, () => {}, display)).flat();
-   usePinFaces(saved, options);
++  const effectiveSaved = !stored && options.some((control) => control.id === "handheld:mode" || control.id === "handheld:power")
++    ? HANDHELD_DEFAULT_PINS : saved;
++  usePinFaces(effectiveSaved, options);
    return null;
  }
-@@ -410,19 +412,22 @@ export function QuickSettingsPrimer({ open }: { open: boolean }) {
+ 
+@@ -410,19 +415,22 @@ export function QuickSettingsPrimer({ open }: { open: boolean }) {
    return reading && !open ? <PrimePins /> : null;
  }
  
@@ -2830,7 +2877,7 @@ index bdea81c..b9c7f6f 100644
    const faces = usePinFaces(pins, options);
    // Keep the first six configured slots. Extra preferences can replace a
    // missing device only if it has no remembered face.
-@@ -486,7 +491,7 @@ export function QuickSettingsPreview({ active, priority, device, openPage, openA
+@@ -486,7 +494,7 @@ export function QuickSettingsPreview({ active, priority, device, openPage, openA
      if (!id) return false;
      if (shown.filter(Boolean).length < 2) return "edge";
      setEditing(null);
@@ -2839,7 +2886,7 @@ index bdea81c..b9c7f6f 100644
      setMoving(id);
    }, priority, active || !!draft);
    useHints(draft ? [["dpad", "Move"], ["x", "Confirm"], ["y", "Remove"], ["b", "Cancel"]]
-@@ -604,9 +609,9 @@ export function LosslessWidget({ back, priority }: { back: () => void; priority:
+@@ -604,9 +612,9 @@ export function LosslessWidget({ back, priority }: { back: () => void; priority:
    </section></div>;
  }
  
@@ -2851,15 +2898,24 @@ index bdea81c..b9c7f6f 100644
    priority: number;
    device: QuickDevice;
    initialPage?: QuickPage | null;
-@@ -619,7 +624,7 @@ export function QuickSettingsWidget({ back, priority, device, openApp, initialPa
+@@ -617,10 +625,14 @@ export function QuickSettingsWidget({ back, priority, device, openApp, initialPa
+   const [focus, setFocus] = useState("");
+   const [edit, setEdit] = useState<string | null>(null);
    const [status, setStatus] = useState("");
-   const pins = usePins();
+-  const pins = usePins();
++  const stored = useStore((state) => state.settings?.aster?.quickPins);
++  const saved = usePins();
    const display = useDisplayControls(isTauri && !page);
 -  const options = useOptions(device, setPage, openApp, display, !page, pageFrame);
+-  const visible = visiblePins(pins, Object.values(options).flat()).map(({ id }) => id);
 +  const options = useOptions(device, setPage, openApp, leave, display, !page, pageFrame);
-   const visible = visiblePins(pins, Object.values(options).flat()).map(({ id }) => id);
++  const allOptions = Object.values(options).flat();
++  const pins = !stored && allOptions.some((control) => control.id === "handheld:mode" || control.id === "handheld:power")
++    ? HANDHELD_DEFAULT_PINS : saved;
++  const visible = visiblePins(pins, allOptions).map(({ id }) => id);
    const board = useRef<HTMLDivElement>(null);
    const choices = useQuickChoice(options[group], board, priority, !page);
+   const columns = useGridColumns(board, group);
 diff --git a/src/components/SettingsShortcutIcon.tsx b/src/components/SettingsShortcutIcon.tsx
 index cca874d..93416ba 100644
 --- a/src/components/SettingsShortcutIcon.tsx
@@ -3012,7 +3068,7 @@ index 1a329c9..ee33f7e 100644
  }
 -
 diff --git a/src/useHandheldControls.ts b/src/useHandheldControls.ts
-index 6d49228..b3fc02f 100644
+index 6d49228..8597913 100644
 --- a/src/useHandheldControls.ts
 +++ b/src/useHandheldControls.ts
 @@ -9,13 +9,25 @@ import { toast, useStore } from "./store";
@@ -3037,7 +3093,7 @@ index 6d49228..b3fc02f 100644
 +] as const;
 +
 +function allyModeLabel(mode: number | null | undefined) {
-+  return mode === 2 ? "Silent" : mode === 0 ? "Performance" : mode === 1 ? "Turbo" : "ASUS";
++  return mode === 2 ? "Silent" : mode === 0 ? "Performance" : mode === 1 ? "Turbo" : mode === 3 ? "Windows" : mode === 4 ? "Manual" : "ASUS";
 +}
 +
  // Position 0 is «Automatic», the maker's own limits; then one watt each, from the least the device takes.
@@ -3052,7 +3108,18 @@ index 6d49228..b3fc02f 100644
    const games = useStore((state) => state.games);
    const [status, setStatus] = useState<Status | null>(null);
    const [draft, setDraft] = useState<number | null>(null);
-@@ -94,9 +106,51 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -41,8 +53,9 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+   const live = useRef(false);
+   const generation = useRef(0);
+ 
++  const switchingMode = useRef(false);
+   const load = () => {
+-    if (writing.current || charging.current || wanted.current) return;
++    if (writing.current || charging.current || switchingMode.current || wanted.current) return;
+     const request = ++generation.current;
+     void invoke<Status | null>("handheld_status").then((next) => {
+       if (next === null) absent = true;
+@@ -94,9 +107,53 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
      };
    }, [active]);
  
@@ -3077,7 +3144,6 @@ index 6d49228..b3fc02f 100644
 +      }) });
 +  }
 +  const ally = status?.ally;
-+  const switchingMode = useRef(false);
 +  if (ally) {
 +    const modeName = allyModeLabel(ally.mode);
 +    const spl = ally.limits?.[0] && ally.limits[0] > 0 ? `${ally.limits[0]} W` : "";
@@ -3093,6 +3159,9 @@ index 6d49228..b3fc02f 100644
 +      select: (id) => {
 +        const nextMode = Number(id);
 +        if (!Number.isInteger(nextMode) || switchingMode.current) return;
++        if (timer.current) { window.clearTimeout(timer.current); timer.current = 0; }
++        wanted.current = null;
++        setDraft(null);
 +        switchingMode.current = true;
 +        generation.current++;
 +        void invoke<Status>("handheld_set_mode", { mode: nextMode })
@@ -3104,7 +3173,7 @@ index 6d49228..b3fc02f 100644
    const power = status?.power;
    if (power) {
      const max = power.max - power.min + 1;
-@@ -116,7 +170,12 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -116,7 +173,12 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
    }
    const charge = status?.charge;
    if (charge != null) {
@@ -3119,7 +3188,7 @@ index 6d49228..b3fc02f 100644
        charging.current = true;
        generation.current++;
 diff --git a/src/views/Apps.tsx b/src/views/Apps.tsx
-index 59fc0f8..f3d2739 100644
+index 59fc0f8..d75f132 100644
 --- a/src/views/Apps.tsx
 +++ b/src/views/Apps.tsx
 @@ -31,12 +31,12 @@ const PLUS = (
@@ -3224,7 +3293,7 @@ index 59fc0f8..f3d2739 100644
  
    useEffect(() => {
      if (!active) return;
-@@ -129,15 +162,16 @@ export function Apps({ active }: { active: boolean }) {
+@@ -129,15 +162,17 @@ export function Apps({ active }: { active: boolean }) {
    useEffect(() => {
      setArmed(null);
      setRemoving(null);
@@ -3239,12 +3308,13 @@ index 59fc0f8..f3d2739 100644
 -  const options = (game: Game, n: number) => {
 -    setIndex(n);
 +  const options = (game: Game, n: number, launcher = false) => {
++    setRow(launcher ? "launchers" : "apps");
 +    if (launcher) setLauncherIndex(n);
 +    else setIndex(n);
      useStore.setState({ gameMenu: game });
    };
    const close = (a: Game) => {
-@@ -151,16 +185,27 @@ export function Apps({ active }: { active: boolean }) {
+@@ -151,16 +186,27 @@ export function Apps({ active }: { active: boolean }) {
      (a) => {
        if (a === "y" || a === "search") return setSearching(true);
        if (a === "b" && query !== null) return searchApps(null);
@@ -3273,7 +3343,7 @@ index 59fc0f8..f3d2739 100644
            return app ? isRunning ? close(app) : setRemoving(app) : "edge";
          default:
            return false;
-@@ -171,9 +216,11 @@ export function Apps({ active }: { active: boolean }) {
+@@ -171,9 +217,11 @@ export function Apps({ active }: { active: boolean }) {
    );
    const hints: Hint[] = !app
      ? [["a", "Add app"], ["y", "Search"]]
@@ -3288,7 +3358,7 @@ index 59fc0f8..f3d2739 100644
    const searchHints: Hint[] = query !== null ? [...hints.map(([button, label]) => button === "y" ? [button, "Search apps"] as Hint : [button, label] as Hint), ["b", "Show all apps"]]
      : hints.map(([button, label]) => button === "y" ? [button, "Search apps"] as Hint : [button, label] as Hint);
    useHints(app ? [...searchHints, ["menu", "App options"]] : searchHints, Layer.view, active && !adding && !searching);
-@@ -182,8 +229,9 @@ export function Apps({ active }: { active: boolean }) {
+@@ -182,8 +230,9 @@ export function Apps({ active }: { active: boolean }) {
    const step = (TILE_W + GAP) * rem;
    const extra = TILE_W * (FOCUS_SCALE - 1) * rem;
    const xOf = (n: number) => (n - i) * step + (n > i ? extra : 0);
@@ -3299,7 +3369,7 @@ index 59fc0f8..f3d2739 100644
      const hidden = n < i - 1 || xOf(n) > 125 * rem;
      return <motion.div key={x.kind === "app" ? x.app.id : "add"} className="apps-slot" initial={false}
        animate={{ x: xOf(n), scale: focused ? FOCUS_SCALE : 1, opacity: hidden ? 0 : n === i - 1 ? 0.4 : 1 }}
-@@ -191,7 +239,7 @@ export function Apps({ active }: { active: boolean }) {
+@@ -191,37 +240,57 @@ export function Apps({ active }: { active: boolean }) {
      x.kind === "app" ? (
        <AppTile
          app={x.app}
@@ -3308,13 +3378,18 @@ index 59fc0f8..f3d2739 100644
          nearby={n >= i - 1 && xOf(n) <= 150 * rem}
          running={running.some((r) => r.id === x.app.id)}
          starting={appStarting(running, x.app.id)}
-@@ -202,26 +250,46 @@ export function Apps({ active }: { active: boolean }) {
+         armed={armed === x.app.id}
+         closing={closingIds.includes(x.app.id)}
+-        onClick={() => { setIndex(n); open(n); }}
++        onClick={() => { setRow("apps"); setIndex(n); open(n); }}
+         onOptions={() => options(x.app, n)}
        />
      ) : (
        <AddTile
 -        focused={n === i}
+-        onClick={() => { setIndex(n); open(n); }}
 +        focused={focused}
-         onClick={() => { setIndex(n); open(n); }}
++        onClick={() => { setRow("apps"); setIndex(n); open(n); }}
        />
      )}</motion.div>;
    });
@@ -3332,7 +3407,7 @@ index 59fc0f8..f3d2739 100644
 +        starting={appStarting(running, item.id)}
 +        armed={armed === item.id}
 +        closing={closingIds.includes(item.id)}
-+        onClick={() => { setLauncherIndex(n); launch(item); }}
++        onClick={() => { setRow("launchers"); setLauncherIndex(n); launch(item); }}
 +        onOptions={() => options(item, n, true)}
 +      />
 +    </motion.div>;
@@ -3359,7 +3434,12 @@ index 59fc0f8..f3d2739 100644
          // The wheel moves one tile at a time, as on Home's shelf.
          if (!active || event.ctrlKey) return;
          const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-@@ -237,6 +305,26 @@ export function Apps({ active }: { active: boolean }) {
+@@ -233,10 +302,30 @@ export function Apps({ active }: { active: boolean }) {
+         if (Math.abs(wheel.current.delta) < 48) return;
+         const next = i + Math.sign(wheel.current.delta);
+         wheel.current.delta = 0;
+-        if (next >= 0 && next < tiles.length) setIndex(next);
++        if (next >= 0 && next < tiles.length) { setRow("apps"); setIndex(next); }
        }}>
          {tileList}
        </div>
@@ -3377,7 +3457,7 @@ index 59fc0f8..f3d2739 100644
 +            if (Math.abs(launcherWheel.current.delta) < 48) return;
 +            const next = li + Math.sign(launcherWheel.current.delta);
 +            launcherWheel.current.delta = 0;
-+            if (next >= 0 && next < launchers.length) setLauncherIndex(next);
++            if (next >= 0 && next < launchers.length) { setRow("launchers"); setLauncherIndex(next); }
 +          }}>
 +            {launcherList}
 +          </div>
