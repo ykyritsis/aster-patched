@@ -1,3 +1,15 @@
+diff --git a/src-tauri/src/amd_controls.rs b/src-tauri/src/amd_controls.rs
+index 2cc7de4..3c34c9e 100644
+--- a/src-tauri/src/amd_controls.rs
++++ b/src-tauri/src/amd_controls.rs
+@@ -237,6 +237,7 @@ mod platform {
+             read_status(&helper).await.map_err(|_| REJECTED)?
+         };
+         if after.controls.iter().any(|control| control.id == id && control.value == value) {
++            crate::handheld_asus::adlx_invalidate();
+             return Ok(after);
+         }
+         crate::log::warn(&format!("Radeon ADLX set: driver readback did not confirm {}", control.id));
 diff --git a/src-tauri/src/apps.rs b/src-tauri/src/apps.rs
 index 52ebbd0..f5fc851 100644
 --- a/src-tauri/src/apps.rs
@@ -151,7 +163,7 @@ index 58cd97c..5c79b31 100644
      tauri::async_runtime::spawn_blocking(move || open(&app, &game, false)).await.map_err(|error| error.to_string())?
  }
 diff --git a/src-tauri/src/guide.rs b/src-tauri/src/guide.rs
-index 300cc6c..f13d7fb 100644
+index 300cc6c..0015564 100644
 --- a/src-tauri/src/guide.rs
 +++ b/src-tauri/src/guide.rs
 @@ -22,6 +22,23 @@ static PAD_CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -178,7 +190,82 @@ index 300cc6c..f13d7fb 100644
  
  #[tauri::command]
  pub(crate) fn guide_set_input_available(webview: tauri::Webview, available: bool, home_shortcut: Option<u8>) {
-@@ -2370,8 +2387,10 @@ mod native {
+@@ -233,6 +250,38 @@ pub(crate) struct ConnectedPad {
+     pub(crate) playstation: bool,
+     /// Aster reads it by itself. An emulator finds it only if its SDL knows it (emulator_motion::reads_steam_controller).
+     pub(crate) steam_controller: bool,
++    pub(crate) vendor: u16,
++    pub(crate) product: u16,
++}
++
++/// Counts external physical controllers connected right now (excluding virtual pads and the
++/// ROG Ally's own built-in gamepad). Used by dock mode to hand Player 1 to wireless/USB controllers.
++#[cfg(windows)]
++pub(crate) fn external_controller_count(builtin_present: bool) -> usize {
++    let Ok(pads) = CONNECTED_PADS.lock() else { return 0 };
++    let mut definite_external = 0usize;
++    let mut generic_or_builtin = 0usize;
++    for pad in pads.iter() {
++        let is_asus = pad.vendor == 0x0B05 && matches!(pad.product, 0x1B4C | 0x1ABE);
++        if is_asus {
++            generic_or_builtin += 1;
++            continue;
++        }
++        if pad.playstation || pad.steam_controller {
++            definite_external += 1;
++            continue;
++        }
++        // Generic XInput/045E:028E/unknown-VID pads could be the Ally's built-in XInput interface.
++        let could_be_builtin = pad.vendor == 0
++            || (pad.vendor == 0x045E && matches!(pad.product, 0x028E | 0x02FF | 0x0000));
++        if could_be_builtin {
++            generic_or_builtin += 1;
++        } else {
++            definite_external += 1;
++        }
++    }
++    let extra_generic = if builtin_present { generic_or_builtin.saturating_sub(1) } else { generic_or_builtin };
++    definite_external + extra_generic
+ }
+ 
+ /// SDL inventory of physical pads in connection order.
+@@ -324,7 +373,7 @@ fn arranged(mut pads: Vec<ConnectedPad>, wanted: EmulatorPads) -> Vec<ConnectedP
+ #[test]
+ fn the_xbox_pad_takes_the_place_of_the_steam_controller_only_once_it_is_there() {
+     let pad = |name: &str, steam_controller| ConnectedPad {
+-        guid: None, sdl_name: Some(name.into()), sdl_player: None, xinput_slot: None, playstation: false, steam_controller,
++        guid: None, sdl_name: Some(name.into()), sdl_player: None, xinput_slot: None, playstation: false, steam_controller, vendor: 0, product: 0,
+     };
+     let order = |pads, wanted| arranged(pads, wanted).into_iter().filter_map(|pad| pad.sdl_name).collect::<Vec<_>>();
+     let names = |pads| order(pads, EmulatorPads::Xbox);
+@@ -1273,6 +1322,8 @@ mod native {
+         edges: PadEdges,
+         guid: Option<[u8; 16]>,
+         sdl_name: Option<String>,
++        vendor: u16,
++        product: u16,
+         youtube_back_held: u32,
+         /// Which triggers, R1 and Start were already held when Home went down (guide_gesture.rs).
+         chord: super::guide_gesture::ChordButtons,
+@@ -1703,7 +1754,7 @@ mod native {
+                             let guid = pad_guid.map(|read| read(*id).data);
+                             // Seen in no other way: this PC keeps the slow list.
+                             if slow && !virtual_device && guid.is_some_and(only_directinput) { let _ = std::fs::write(&note, SLOW_PADS_KEEP); }
+-                            pads.insert(*id, LivePad { handle, guide_down: false, identity, xinput_slot, path, key, battery_asked: (0, Instant::now()), edges: PadEdges::default(), guid, sdl_name, youtube_back_held: 0, chord: Default::default(), deliberate_b: Default::default(), deliberate_a: Default::default(), mute: Default::default(), circle: false, light: 0 });
++                            pads.insert(*id, LivePad { handle, guide_down: false, identity, xinput_slot, path, key, battery_asked: (0, Instant::now()), edges: PadEdges::default(), guid, sdl_name, vendor, product, youtube_back_held: 0, chord: Default::default(), deliberate_b: Default::default(), deliberate_a: Default::default(), mute: Default::default(), circle: false, light: 0 });
+                             topology_changed = true;
+                         }
+                         if topology_changed {
+@@ -1722,6 +1773,8 @@ mod native {
+                                     xinput_slot: pad.xinput_slot,
+                                     playstation: pad.identity.playstation(),
+                                     steam_controller: pad.identity.steam_controller(),
++                                    vendor: pad.vendor,
++                                    product: pad.product,
+                                 }).collect();
+                             }
+                         }
+@@ -2370,8 +2423,10 @@ mod native {
                  }
                  last_surface = Some((foreground as isize, foreground_renderer));
                  let held_ms = guide_gesture.held(now).map_or(0, |held| held.as_millis());
@@ -189,7 +276,7 @@ index 300cc6c..f13d7fb 100644
                      crate::panel_hold::voice_yields();
                      let handle = app.clone();
                      let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis());
-@@ -3279,6 +3298,12 @@ mod native {
+@@ -3279,6 +3334,12 @@ mod native {
  
      #[test]
      fn shift_tab_is_taken_whole_and_asks_once() {
@@ -202,7 +289,7 @@ index 300cc6c..f13d7fb 100644
          let mut held = None;
          // Tab alone, and Alt+Shift+Tab, stay with the game and with Windows.
          assert_eq!(panel_key_edge(&mut held, true, false, false), (false, false));
-@@ -3300,8 +3325,11 @@ mod native {
+@@ -3300,8 +3361,11 @@ mod native {
          use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, KBDLLHOOKSTRUCT, PostThreadMessageW, WM_KEYDOWN, WM_SYSKEYDOWN};
          thread_local!(static HELD: std::cell::Cell<(Option<bool>, u32)> = const { std::cell::Cell::new((None, 0)) });
          if code == 0 && (*(lparam as *const KBDLLHOOKSTRUCT)).vkCode == 0x09 {
@@ -215,7 +302,7 @@ index 300cc6c..f13d7fb 100644
              let (mut held, last) = HELD.get();
              // Windows repeats a held key within a second: after longer, its release was missed.
              if down && time.wrapping_sub(last) > 1200 { held = None; }
-@@ -4272,9 +4300,91 @@ mod native {
+@@ -4272,9 +4336,91 @@ mod native {
  
      // Steam also receives the physical button. A passive Steam window may activate
      // between button down and button up, or just after the panel becomes visible.
@@ -308,7 +395,7 @@ index 300cc6c..f13d7fb 100644
          };
          let front = unsafe { GetForegroundWindow() };
          let conflict = steam_took_home(app, origin, front);
-@@ -4284,8 +4394,12 @@ mod native {
+@@ -4284,8 +4430,12 @@ mod native {
              let restored = unsafe { SetForegroundWindow(original) != 0 || GetForegroundWindow() == original }
                  || (is_main_window(app, original) && focus_from_guide_gesture(original, front));
              crate::log::info(&format!("Home Steam activation before panel: restored={restored}"));
@@ -321,7 +408,7 @@ index 300cc6c..f13d7fb 100644
          super::steam_home::check(app, origin.game, conflict);
  
          // Windows may refuse to activate the game before Aster owns the
-@@ -4398,7 +4512,12 @@ mod native {
+@@ -4398,7 +4548,12 @@ mod native {
                  return;
              }
          }
@@ -336,17 +423,18 @@ index 300cc6c..f13d7fb 100644
          if !dashboard && crate::launcher::xbox_game_bar(app, foreground) {
              if crate::app_controller::open_game_bar(foreground) { return; }
 diff --git a/src-tauri/src/handheld.rs b/src-tauri/src/handheld.rs
-index 5bcc9e6..91ae5cd 100644
+index 5bcc9e6..1589e6d 100644
 --- a/src-tauri/src/handheld.rs
 +++ b/src-tauri/src/handheld.rs
-@@ -17,10 +17,34 @@ impl Limits {
+@@ -17,10 +17,57 @@ impl Limits {
      pub(crate) fn top(&self) -> u32 { if on_charger() { self.charger } else { self.battery } }
  }
  
-+/// ASUS ROG Ally model profile (wattage presets match Armoury Crate / Scarlett).
++/// ASUS ROG Ally model profile (wattage presets & OEM boost curves match Armoury Crate SE / Scarlett).
 +#[derive(Clone, Copy, Debug, PartialEq)]
 +pub(crate) struct AllySpec {
 +    pub(crate) name: &'static str,
++    pub(crate) code: &'static str,
 +    pub(crate) silent: u32,
 +    pub(crate) performance: u32,
 +    pub(crate) turbo: u32,
@@ -365,6 +453,28 @@ index 5bcc9e6..91ae5cd 100644
 +            _ => if plugged { self.turbo_plugged } else { self.turbo },
 +        }
 +    }
++    /// Exact ASUS OEM boost rails `[SPL, SPPT, FPPT]` per model and power source (from Scarlett `MakerLimits`).
++    pub(crate) fn mode_rails(&self, mode: u32, plugged: bool) -> Option<[u32; 3]> {
++        match (self.code, mode, plugged) {
++            ("RC71L", 2, _) => Some([10, 14, 17]),
++            ("RC71L", 0, _) => Some([15, 20, 25]),
++            ("RC71L", 1, false) => Some([25, 30, 35]),
++            ("RC71L", 1, true) => Some([30, 43, 53]),
++            ("RC72L", 2, _) => Some([13, 13, 13]),
++            ("RC72L", 0, _) => Some([17, 24, 29]),
++            ("RC72L", 1, false) => Some([25, 30, 35]),
++            ("RC72L", 1, true) => Some([30, 43, 53]),
++            ("RC73X", 2, _) => Some([13, 19, 23]),
++            ("RC73X", 0, _) => Some([17, 24, 30]),
++            ("RC73X", 1, false) => Some([25, 30, 35]),
++            ("RC73X", 1, true) => Some([35, 45, 55]),
++            ("RC74X", 2, _) => Some([13, 13, 23]),
++            ("RC74X", 0, _) => Some([17, 17, 30]),
++            ("RC74X", 1, false) => Some([25, 25, 35]),
++            ("RC74X", 1, true) => Some([35, 35, 55]),
++            _ => None,
++        }
++    }
 +}
 +
  #[derive(Clone, Copy, Debug, PartialEq)]
@@ -376,7 +486,7 @@ index 5bcc9e6..91ae5cd 100644
      Lenovo(Limits),
      /// Recognised, with no way to set a limit that is known to work.
      Programs,
-@@ -38,6 +62,8 @@ pub(crate) enum Order {
+@@ -38,6 +85,8 @@ pub(crate) enum Order {
      Mode(u32),
      /// Spares the battery by stopping the charge early.
      Charge(bool),
@@ -385,32 +495,48 @@ index 5bcc9e6..91ae5cd 100644
  }
  
  #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-@@ -58,12 +84,18 @@ fn board_of(maker: &str, product: &str, board_maker: &str, board: &str) -> Optio
-     // ASUS names itself on every desktop board too: only the code of the handheld itself counts.
-     let code = if board.starts_with("RC7") { board.as_str() } else { product.split([' ', '_']).find(|word| word.starts_with("RC7")).unwrap_or_default() };
-     if (board_maker.starts_with("ASUS") || maker.starts_with("ASUS")) && !code.is_empty() {
+@@ -55,15 +104,31 @@ pub(crate) struct Reading {
+ fn board_of(maker: &str, product: &str, board_maker: &str, board: &str) -> Option<Board> {
+     let [maker, product, board_maker, board] = [maker, product, board_maker, board].map(|text| text.trim().to_uppercase());
+     let limits = |min, battery, charger| Limits { min, battery, charger };
+-    // ASUS names itself on every desktop board too: only the code of the handheld itself counts.
+-    let code = if board.starts_with("RC7") { board.as_str() } else { product.split([' ', '_']).find(|word| word.starts_with("RC7")).unwrap_or_default() };
+-    if (board_maker.starts_with("ASUS") || maker.starts_with("ASUS")) && !code.is_empty() {
 -        return Some(if code.starts_with("RC71") || code.starts_with("RC72") { Board::Asus(limits(7, 25, 30), [15, 15]) }
 -            else if code.starts_with("RC73XA") || code.starts_with("RC74XA") { Board::Asus(limits(7, 25, 35), [14, 19]) }
 -            // The ROG Xbox Ally went on drawing about 20 W when Panel de Control asked for 5: under what the firmware takes for the
 -            // boosts it keeps its own numbers. With the boosts of the X it is asked for nothing it refuses, up to ASUS' own 20 W.
 -            else if code.starts_with("RC73YA") { Board::Asus(limits(7, 20, 20), [14, 19]) }
 -            else { Board::Programs });
-+        return Some(if code.starts_with("RC71") {
-+            Board::Asus(limits(7, 25, 35), [15, 15], AllySpec { name: "ROG Ally", silent: 10, performance: 15, turbo: 25, turbo_plugged: 30, trigger_motors: false })
-+        } else if code.starts_with("RC72") {
-+            Board::Asus(limits(7, 25, 35), [15, 15], AllySpec { name: "ROG Ally X", silent: 13, performance: 17, turbo: 25, turbo_plugged: 30, trigger_motors: false })
-+        } else if code.starts_with("RC73XA") || code.starts_with("RC73X") {
-+            Board::Asus(limits(7, 25, 35), [14, 19], AllySpec { name: "ROG Xbox Ally X", silent: 13, performance: 17, turbo: 25, turbo_plugged: 35, trigger_motors: true })
-+        } else if code.starts_with("RC74XA") || code.starts_with("RC74X") {
-+            Board::Asus(limits(7, 25, 35), [14, 19], AllySpec { name: "ROG Xbox Ally X20", silent: 13, performance: 17, turbo: 25, turbo_plugged: 35, trigger_motors: true })
-+        } else if code.starts_with("RC73YA") || code.starts_with("RC73Y") {
-+            // The ROG Xbox Ally's Silent is 6 W (falling back to 7 W if refused), Performance 15 W, Turbo 20 W (up to 35 W manual when plugged in).
-+            Board::Asus(limits(7, 20, 35), [14, 19], AllySpec { name: "ROG Xbox Ally", silent: 6, performance: 15, turbo: 20, turbo_plugged: 20, trigger_motors: true })
-+        } else { Board::Programs });
++    // ASUS names itself on every desktop board too: only the RC7x handheld board code counts.
++    let is_asus = board_maker.contains("ASUS") || maker.contains("ASUS");
++    let has = |prefix: &str| board.starts_with(prefix) || product.contains(prefix);
++    if is_asus {
++        if has("RC74X") {
++            return Some(Board::Asus(limits(5, 25, 35), [14, 19], AllySpec { name: "ROG Xbox Ally X20", code: "RC74X", silent: 13, performance: 17, turbo: 25, turbo_plugged: 35, trigger_motors: true }));
++        }
++        if has("RC73X") {
++            return Some(Board::Asus(limits(5, 25, 35), [14, 19], AllySpec { name: "ROG Xbox Ally X", code: "RC73X", silent: 13, performance: 17, turbo: 25, turbo_plugged: 35, trigger_motors: true }));
++        }
++        if has("RC73Y") {
++            // ROG Xbox Ally (Ryzen Z2 A): 6 / 15 / 20 W (falls back to 7 W if firmware refuses 6 W).
++            return Some(Board::Asus(limits(6, 20, 20), [14, 19], AllySpec { name: "ROG Xbox Ally", code: "RC73Y", silent: 6, performance: 15, turbo: 20, turbo_plugged: 20, trigger_motors: true }));
++        }
++        if has("RC72L") || has("RC72") {
++            return Some(Board::Asus(limits(7, 25, 35), [15, 15], AllySpec { name: "ROG Ally X", code: "RC72L", silent: 13, performance: 17, turbo: 25, turbo_plugged: 30, trigger_motors: false }));
++        }
++        if has("RC71L") || has("RC71") {
++            return Some(Board::Asus(limits(7, 25, 30), [15, 15], AllySpec { name: "ROG Ally", code: "RC71L", silent: 10, performance: 15, turbo: 25, turbo_plugged: 30, trigger_motors: false }));
++        }
++        // Any future RC7x ROG Ally revision gets safe 7–20 W support automatically.
++        let code = if board.starts_with("RC7") { board.as_str() } else { product.split([' ', '_']).find(|w| w.starts_with("RC7")).unwrap_or_default() };
++        if !code.is_empty() {
++            return Some(Board::Asus(limits(7, 20, 20), [15, 15], AllySpec { name: "ROG Ally", code: "RC7", silent: 10, performance: 15, turbo: 20, turbo_plugged: 20, trigger_motors: false }));
++        }
      }
      if maker == "LENOVO" {
          return match product.as_str() {
-@@ -97,14 +129,14 @@ pub(crate) fn board() -> Option<Board> { None }
+@@ -97,14 +162,14 @@ pub(crate) fn board() -> Option<Board> { None }
  
  /// Anything Windows does not call "on the charger" counts as battery, the lower of the two.
  #[cfg(windows)]
@@ -427,7 +553,7 @@ index 5bcc9e6..91ae5cd 100644
  
  /// The makers' programs by their Start menu names, and the one people put in their place.
  const PROGRAMS: [&str; 7] = ["armoury crate", "legion space", "msi center m", "ayaspace", "onexconsole", "one launcher", "handheld companion"];
-@@ -121,16 +153,198 @@ pub(crate) fn maker_app(name: &str) -> bool { board().is_some() && named_as_make
+@@ -121,16 +186,243 @@ pub(crate) fn maker_app(name: &str) -> bool { board().is_some() && named_as_make
  pub(crate) struct Power { min: u32, max: u32, watts: Option<u32> }
  
  #[derive(Serialize)]
@@ -462,8 +588,8 @@ index 5bcc9e6..91ae5cd 100644
 +            trigger_vibration: 100,
 +            stick_deadzone: 0,
 +            trigger_range: 100,
-+            back_left: "off".into(),
-+            back_right: "off".into(),
++            back_left: "default".into(),
++            back_right: "default".into(),
 +            embedded_enabled: true,
 +        }
 +    }
@@ -484,6 +610,36 @@ index 5bcc9e6..91ae5cd 100644
 +    back_left: String,
 +    back_right: String,
 +    embedded_enabled: bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub(crate) struct AllyDockPrefs {
++    #[serde(default = "default_true")]
++    pub(crate) auto_display: bool,
++    #[serde(default = "default_true")]
++    pub(crate) auto_turbo: bool,
++    #[serde(default = "default_true")]
++    pub(crate) auto_controller: bool,
++}
++
++fn default_true() -> bool { true }
++
++impl Default for AllyDockPrefs {
++    fn default() -> Self {
++        Self { auto_display: true, auto_turbo: true, auto_controller: true }
++    }
++}
++
++#[derive(Serialize)]
++#[serde(rename_all = "camelCase")]
++struct AllyDockStatus {
++    docked: bool,
++    topology: &'static str,
++    external_controllers: usize,
++    auto_display: bool,
++    auto_turbo: bool,
++    auto_controller: bool,
 +}
 +
 +#[derive(Serialize)]
@@ -517,10 +673,11 @@ index 5bcc9e6..91ae5cd 100644
 +    vram_mb: Option<u32>,
 +    vram_choices_mb: Vec<u32>,
 +    controller: AllyControllerStatus,
++    dock: AllyDockStatus,
 +}
 +
 +#[cfg(windows)]
-+fn read_ally_telemetry(spec: AllySpec, now: &Reading, saved_charge_limit: Option<u32>, saved_charge: Option<bool>, prefs: &AllyControllerPrefs) -> Ally {
++fn read_ally_telemetry(spec: AllySpec, now: &Reading, saved_charge_limit: Option<u32>, saved_charge: Option<bool>, prefs: &AllyControllerPrefs, dock_prefs: &AllyDockPrefs) -> Ally {
 +    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 +    let mut state: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
 +    let available = unsafe { GetSystemPowerStatus(&mut state) } != 0;
@@ -529,6 +686,11 @@ index 5bcc9e6..91ae5cd 100644
 +    let adlx = crate::handheld_asus::adlx_read();
 +    let (armoury_installed, armoury_paused) = crate::handheld_asus::armoury::status();
 +    let vram = crate::handheld_asus::vram::read();
++    let builtin_on = crate::handheld_asus::hid::gamepad_present().unwrap_or(prefs.embedded_enabled);
++    let disp = crate::handheld_asus::dock::query_displays();
++    let docked = disp.is_some_and(|d| d.external > 0);
++    let topology = disp.map(|d| crate::handheld_asus::dock::topology_id(d.topology)).unwrap_or("internal");
++    let external_controllers = crate::guide::external_controller_count(builtin_on);
 +    let charge_limit = saved_charge_limit
 +        .or_else(|| saved_charge.map(|on| if on { 80 } else { 100 }))
 +        .unwrap_or(100);
@@ -572,7 +734,16 @@ index 5bcc9e6..91ae5cd 100644
 +            trigger_range: prefs.trigger_range,
 +            back_left: prefs.back_left.clone(),
 +            back_right: prefs.back_right.clone(),
-+            embedded_enabled: prefs.embedded_enabled,
++            // Always trust real Windows hardware gamepad presence so the UI toggle can never drift out of sync.
++            embedded_enabled: builtin_on,
++        },
++        dock: AllyDockStatus {
++            docked,
++            topology,
++            external_controllers,
++            auto_display: dock_prefs.auto_display,
++            auto_turbo: dock_prefs.auto_turbo,
++            auto_controller: dock_prefs.auto_controller,
 +        },
 +    }
 +}
@@ -628,7 +799,7 @@ index 5bcc9e6..91ae5cd 100644
  }
  
  /// No watts: the maker's own limits again.
-@@ -139,11 +353,85 @@ pub(crate) async fn handheld_set_limit(watts: Option<u32>) -> Result<Status, Str
+@@ -139,11 +431,97 @@ pub(crate) async fn handheld_set_limit(watts: Option<u32>) -> Result<Status, Str
      tauri::async_runtime::spawn_blocking(move || power::set_limit(watts)).await.ok().flatten().ok_or_else(|| REFUSED.into())
  }
  
@@ -711,10 +882,22 @@ index 5bcc9e6..91ae5cd 100644
 +        .await.ok().flatten().ok_or_else(|| "AMD driver did not accept that graphics setting".into())
 +}
 +
++#[tauri::command]
++pub(crate) async fn handheld_set_dock_prefs(auto_display: bool, auto_turbo: bool, auto_controller: bool) -> Result<Status, String> {
++    tauri::async_runtime::spawn_blocking(move || power::set_dock_prefs(auto_display, auto_turbo, auto_controller))
++        .await.ok().flatten().ok_or_else(|| "Could not update dock settings".into())
++}
++
++#[tauri::command]
++pub(crate) async fn handheld_set_display_topology(topology: String) -> Result<Status, String> {
++    tauri::async_runtime::spawn_blocking(move || power::set_display_topology(topology))
++        .await.ok().flatten().ok_or_else(|| "Windows could not switch display output".into())
++}
++
  pub(crate) use power::{leave, sleeping, start, stop, woke};
  
  #[cfg(not(windows))]
-@@ -152,7 +440,20 @@ mod power {
+@@ -152,7 +530,22 @@ mod power {
      pub(super) fn here() -> bool { false }
      pub(super) fn status() -> Option<Status> { None }
      pub(super) fn set_limit(_: Option<u32>) -> Option<Status> { None }
@@ -732,10 +915,12 @@ index 5bcc9e6..91ae5cd 100644
 +    pub(super) fn set_embedded_controller(_: bool) -> Option<Status> { None }
 +    pub(super) fn set_trigger_range(_: u8) -> Option<Status> { None }
 +    pub(super) fn set_gpu_feature(_: String, _: bool) -> Option<Status> { None }
++    pub(super) fn set_dock_prefs(_: bool, _: bool, _: bool) -> Option<Status> { None }
++    pub(super) fn set_display_topology(_: String) -> Option<Status> { None }
      pub(crate) fn start(_: &tauri::AppHandle) {}
      pub(crate) fn leave(_: &std::path::Path) {}
      pub(crate) fn stop() {}
-@@ -192,9 +493,15 @@ mod power {
+@@ -192,9 +585,30 @@ mod power {
          /// The player's choice; empty is «Automatic».
          chosen: Option<u32>,
          applied: Option<Applied>,
@@ -745,14 +930,29 @@ index 5bcc9e6..91ae5cd 100644
 +        charge_limit: Option<u32>,
 +        #[serde(default)]
 +        controller: Option<super::AllyControllerPrefs>,
++        /// Whether Aster should pause Armoury Crate SE while running (defaults to `true` on ROG Ally).
++        #[serde(default)]
++        armoury_control: Option<bool>,
++        /// Switch-style dock mode preferences (all enabled by default on ROG Ally).
++        #[serde(default)]
++        dock: Option<super::AllyDockPrefs>,
      }
  
 -    struct Work { app: AppHandle, file: PathBuf, board: Board, note: Note }
-+    struct Work { app: AppHandle, file: PathBuf, board: Board, note: Note, enforced_mode: Option<u32> }
++    struct Work {
++        app: AppHandle,
++        file: PathBuf,
++        board: Board,
++        note: Note,
++        enforced_mode: Option<u32>,
++        manual_layout_override: bool,
++        manual_ctrl_override: bool,
++        auto_disabled_ctrl: bool,
++    }
  
      static WORK: Mutex<Option<Work>> = Mutex::new(None);
      /// One more at each change: a check left waiting by an earlier one is dropped.
-@@ -213,7 +520,7 @@ mod power {
+@@ -213,7 +627,7 @@ mod power {
  
      fn device(board: Board, order: Order, patience: Duration) -> Option<Reading> {
          let reading = match board {
@@ -761,31 +961,32 @@ index 5bcc9e6..91ae5cd 100644
              Board::Lenovo(limits) => lenovo::ask(limits, order, patience),
              Board::Programs => None,
          };
-@@ -299,7 +606,7 @@ mod power {
+@@ -299,7 +713,7 @@ mod power {
      impl Work {
          /// On the disk before the device is told, also if the power goes a moment later.
          fn save(&self) -> bool {
 -            let saved = if self.note.chosen.is_none() && self.note.applied.is_none() {
-+            let saved = if self.note.chosen.is_none() && self.note.applied.is_none() && self.note.charge.is_none() && self.note.charge_limit.is_none() && self.note.controller.is_none() {
++            let saved = if self.note.chosen.is_none() && self.note.applied.is_none() && self.note.charge.is_none() && self.note.charge_limit.is_none() && self.note.controller.is_none() && self.note.armoury_control.is_none() && self.note.dock.is_none() {
                  match std::fs::remove_file(&self.file) {
                      Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                      _ => Ok(()),
-@@ -369,10 +676,13 @@ mod power {
+@@ -369,10 +783,14 @@ mod power {
          }
  
          fn status(&self, now: &Reading) -> Status {
 +            let asus_spec = match self.board { Board::Asus(_, _, spec) => Some(spec), _ => None };
 +            let prefs = self.note.controller.clone().unwrap_or_default();
++            let dock_prefs = self.note.dock.clone().unwrap_or_default();
              Status {
                  power: now.limit.map(|limit| Power { min: limit.min, max: limit.max,
                      watts: self.note.applied.and(self.note.chosen).map(|watts| watts.clamp(limit.min, limit.max)) }),
 -                charge: now.charge,
 +                charge: now.charge.or(self.note.charge).or_else(|| self.note.charge_limit.map(|p| p < 100)).or_else(|| asus_spec.is_some().then_some(false)),
-+                ally: asus_spec.map(|spec| super::read_ally_telemetry(spec, now, self.note.charge_limit, self.note.charge, &prefs)),
++                ally: asus_spec.map(|spec| super::read_ally_telemetry(spec, now, self.note.charge_limit, self.note.charge, &prefs, &dock_prefs)),
              }
          }
      }
-@@ -390,7 +700,65 @@ mod power {
+@@ -390,7 +808,67 @@ mod power {
                  if CHANGE.load(Ordering::Acquire) != change { return; }
                  let Some(work) = guard.as_mut() else { return };
                  let Some(now) = device(work.board, Order::Read, PATIENCE) else { continue };
@@ -812,8 +1013,10 @@ index 5bcc9e6..91ae5cd 100644
 +                if CHANGE.load(Ordering::Acquire) != change { return; }
 +                let Some(work) = guard.as_mut() else { return };
 +                let Board::Asus(limits, boost, spec) = work.board else { return };
++                // When Armoury Crate's power services are paused, nothing fights our limits.
++                if asus::armoury::status().1 { continue; }
 +                let plugged = on_charger();
-+                let target = if let Some(watts) = work.note.applied.and(work.note.chosen) {
++                let (target, mode_rails) = if let Some(watts) = work.note.applied.and(work.note.chosen) {
 +                    // Custom TDP active: check if user switched Armoury Crate to a different mode.
 +                    if let Some(expected) = work.enforced_mode {
 +                        if let Some(actual) = asus::active_mode() {
@@ -830,7 +1033,7 @@ index 5bcc9e6..91ae5cd 100644
 +                            }
 +                        }
 +                    }
-+                    watts
++                    (watts, None)
 +                } else if let Some(mode) = work.enforced_mode {
 +                    // Operating mode active: if Armoury Crate switched to a different mode, yield so Aster reflects it.
 +                    if let Some(actual) = asus::active_mode() {
@@ -843,16 +1046,16 @@ index 5bcc9e6..91ae5cd 100644
 +                            return;
 +                        }
 +                    }
-+                    spec.watts_for_mode(mode, plugged)
++                    (spec.watts_for_mode(mode, plugged), spec.mode_rails(mode, plugged))
 +                } else {
 +                    return;
 +                };
 +                drop(guard);
-+                let _ = asus::enforce_watts(limits, boost, target);
++                let _ = asus::enforce_watts(limits, boost, target, mode_rails);
              }
          });
      }
-@@ -405,7 +773,7 @@ mod power {
+@@ -405,7 +883,7 @@ mod power {
          static NOTED: AtomicBool = AtomicBool::new(false);
          if !NOTED.swap(true, Ordering::AcqRel) { crate::log::info(&format!("handheld: the device answers {now:?}")); }
          // A device that did not answer has no rows this time; the next opening asks again.
@@ -861,7 +1064,7 @@ index 5bcc9e6..91ae5cd 100644
          work.step_aside(&now);
          Some(work.status(&now))
      }
-@@ -429,24 +797,305 @@ mod power {
+@@ -429,24 +907,577 @@ mod power {
              work.note.chosen = earlier.filter(|_| work.note.applied.is_some_and(|applied| applied.written.is_some()));
              work.save();
          }
@@ -1078,24 +1281,286 @@ index 5bcc9e6..91ae5cd 100644
 +    }
 +
 +    pub(super) fn set_embedded_controller(enabled: bool) -> Option<Status> {
-+        let (board, app) = {
++        let (board, app, prefs, has_triggers) = {
 +            let guard = lock();
 +            let work = guard.as_ref()?;
-+            if !matches!(work.board, Board::Asus(..)) { return None; }
-+            (work.board, work.app.clone())
++            let Board::Asus(_, _, spec) = work.board else { return None; };
++            (work.board, work.app.clone(), work.note.controller.clone().unwrap_or_default(), spec.trigger_motors)
 +        };
-+        if !asus::hid::set_embedded_controller(enabled) { return None; }
++        if !asus::hid::set_embedded_controller(enabled, enabled.then_some((&prefs, has_triggers))) {
++            return None;
++        }
 +        let now = device(board, Order::Read, PATIENCE)?;
 +        let status = {
 +            let mut guard = lock();
 +            let work = guard.as_mut()?;
-+            let prefs = work.note.controller.get_or_insert_with(Default::default);
-+            prefs.embedded_enabled = enabled;
++            // Respect manual embedded controller toggle for the remainder of this dock session.
++            work.manual_ctrl_override = true;
++            if enabled { work.auto_disabled_ctrl = false; }
++            let saved = work.note.controller.get_or_insert_with(Default::default);
++            saved.embedded_enabled = enabled;
 +            work.save();
 +            work.status(&now)
 +        };
 +        announce(&app);
 +        Some(status)
++    }
++
++    /// Snaps Aster's main window cleanly edge-to-edge on the active primary monitor after a dock/undock
++    /// display switch so it never ends up clipped, off-screen, or sized for the wrong panel.
++    fn snap_main_window_to_primary(app: &AppHandle) {
++        use windows_sys::Win32::Foundation::POINT;
++        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
++        use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER};
++        let Some(main) = app.get_window("main") else { return };
++        let Ok(hwnd) = main.hwnd() else { return };
++        if !main.is_fullscreen().unwrap_or(true) { return; }
++        unsafe {
++            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
++            if mon.is_null() { return; }
++            let mut info: MONITORINFO = std::mem::zeroed();
++            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
++            if GetMonitorInfoW(mon, &mut info) == 0 { return; }
++            let r = info.rcMonitor;
++            let (w, h) = (r.right - r.left, r.bottom - r.top);
++            if w > 0 && h > 0 {
++                let _ = SetWindowPos(hwnd.0, std::ptr::null_mut(), r.left, r.top, w, h,
++                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
++            }
++        }
++    }
++
++    pub(super) fn set_dock_prefs(auto_display: bool, auto_turbo: bool, auto_controller: bool) -> Option<Status> {
++        let (board, app) = {
++            let mut guard = lock();
++            let work = guard.as_mut()?;
++            if !matches!(work.board, Board::Asus(..)) { return None; }
++            work.note.dock = Some(super::AllyDockPrefs { auto_display, auto_turbo, auto_controller });
++            work.save();
++            (work.board, work.app.clone())
++        };
++        let now = device(board, Order::Read, PATIENCE)?;
++        let status = {
++            let guard = lock();
++            guard.as_ref()?.status(&now)
++        };
++        announce(&app);
++        Some(status)
++    }
++
++    pub(super) fn set_display_topology(topology: String) -> Option<Status> {
++        let code = asus::dock::topology_code(&topology)?;
++        let (board, app) = {
++            let mut guard = lock();
++            let work = guard.as_mut()?;
++            if !matches!(work.board, Board::Asus(..)) { return None; }
++            work.manual_layout_override = true;
++            (work.board, work.app.clone())
++        };
++        if !asus::dock::set_topology(code) { return None; }
++        std::thread::sleep(Duration::from_millis(550));
++        snap_main_window_to_primary(&app);
++        asus::adlx_invalidate();
++        let now = device(board, Order::Read, PATIENCE)?;
++        let status = {
++            let guard = lock();
++            guard.as_ref()?.status(&now)
++        };
++        let _ = app.emit("aster:dock", serde_json::json!({ "docked": asus::dock::query_displays().is_some_and(|d| d.external > 0), "summary": "" }));
++        announce(&app);
++        Some(status)
++    }
++
++    static DOCK_STOP: AtomicBool = AtomicBool::new(false);
++
++    /// Nintendo Switch-style dock watcher for ROG Ally:
++    /// - Automatically switches to TV / External only when docked to a physical HDMI/DP/USB-C display
++    ///   (ignoring virtual streaming displays), snaps Aster to the TV, and restores built-in panel on undock.
++    /// - Automatically boosts to Turbo when docked and restores your handheld mode when undocked.
++    /// - Automatically hands Player 1 to external controllers when docked and re-enables built-in gamepad
++    ///   cleanly in Gamepad mode on undock or controller disconnect.
++    fn start_ally_dock_watcher() {
++        DOCK_STOP.store(false, Ordering::Release);
++        let _ = std::thread::Builder::new().name("handheld-dock".into()).spawn(|| {
++            // Brief settle after startup before observing transitions.
++            std::thread::sleep(Duration::from_secs(2));
++            let initial = asus::dock::query_displays();
++            let mut was_docked = initial.is_some_and(|d| d.external > 0);
++            let mut saved_handheld_mode: Option<u32> = None;
++            let mut ext_gone_since: Option<Instant> = None;
++
++            // If already docked at launch and auto_display is on, make sure Aster fits the active screen cleanly.
++            if was_docked {
++                let (auto_disp, app) = {
++                    let guard = lock();
++                    match guard.as_ref() {
++                        Some(w) => (w.note.dock.clone().unwrap_or_default().auto_display, Some(w.app.clone())),
++                        None => (false, None),
++                    }
++                };
++                if auto_disp && !crate::gaming_mode::streaming_session() {
++                    if initial.is_some_and(|d| d.topology != 8) {
++                        if asus::dock::set_topology(8) {
++                            std::thread::sleep(Duration::from_millis(650));
++                            if let Some(app) = app.as_ref() { snap_main_window_to_primary(app); }
++                            asus::adlx_invalidate();
++                            if let Some(app) = app.as_ref() { announce(app); }
++                        }
++                    }
++                }
++            }
++
++            while !DOCK_STOP.load(Ordering::Acquire) {
++                std::thread::sleep(Duration::from_millis(1500));
++                if DOCK_STOP.load(Ordering::Acquire) { break; }
++                let Some(info) = asus::dock::query_displays() else { continue };
++                let now_docked = info.external > 0;
++
++                // ── DOCK / UNDOCK TRANSITION ─────────────────────────────────────
++                if now_docked != was_docked {
++                    // 600 ms debounce so loose USB-C plugs don't bounce.
++                    std::thread::sleep(Duration::from_millis(600));
++                    if DOCK_STOP.load(Ordering::Acquire) { break; }
++                    let Some(confirm) = asus::dock::query_displays() else { continue };
++                    let confirmed_docked = confirm.external > 0;
++                    if confirmed_docked != now_docked { continue; }
++                    was_docked = confirmed_docked;
++                    ext_gone_since = None;
++
++                    let (board, app, dock_prefs, ctrl_prefs, had_custom_tdp, was_auto_disabled, prev_mode) = {
++                        let mut guard = lock();
++                        let Some(work) = guard.as_mut() else { break };
++                        work.manual_layout_override = false;
++                        work.manual_ctrl_override = false;
++                        let auto_dis = work.auto_disabled_ctrl;
++                        if !confirmed_docked { work.auto_disabled_ctrl = false; }
++                        (
++                            work.board,
++                            work.app.clone(),
++                            work.note.dock.clone().unwrap_or_default(),
++                            work.note.controller.clone().unwrap_or_default(),
++                            work.note.applied.and(work.note.chosen).is_some(),
++                            auto_dis,
++                            work.enforced_mode.or_else(asus::active_mode),
++                        )
++                    };
++                    let Board::Asus(_, _, spec) = board else { break };
++
++                    if confirmed_docked {
++                        crate::log::info("handheld: docked to external display");
++                        let mut notes: Vec<&str> = Vec::new();
++                        if dock_prefs.auto_display && !crate::gaming_mode::streaming_session() && confirm.topology != 8 {
++                            if asus::dock::set_topology(8) {
++                                notes.push("TV mode");
++                                std::thread::sleep(Duration::from_millis(650));
++                                snap_main_window_to_primary(&app);
++                            }
++                        }
++                        asus::adlx_invalidate();
++                        if dock_prefs.auto_turbo && !had_custom_tdp {
++                            let before = prev_mode.filter(|&m| m <= 2).unwrap_or(0);
++                            saved_handheld_mode = Some(before);
++                            if before != 1 {
++                                if device(board, Order::Mode(1), PATIENCE).is_some() {
++                                    if let Some(work) = lock().as_mut() { work.enforced_mode = Some(1); }
++                                    notes.push("Turbo");
++                                }
++                            }
++                        }
++                        let summary = if notes.is_empty() {
++                            "Docked to external display".to_owned()
++                        } else {
++                            format!("Docked — {}", notes.join(" · "))
++                        };
++                        let _ = app.emit("aster:dock", serde_json::json!({ "docked": true, "summary": summary }));
++                        announce(&app);
++                    } else {
++                        crate::log::info("handheld: undocked, restoring handheld mode");
++                        if confirm.topology == 8 {
++                            let _ = asus::dock::set_topology(1);
++                        }
++                        std::thread::sleep(Duration::from_millis(600));
++                        snap_main_window_to_primary(&app);
++                        asus::adlx_invalidate();
++                        if dock_prefs.auto_turbo && !had_custom_tdp {
++                            if let Some(restore_mode) = saved_handheld_mode.take() {
++                                if device(board, Order::Mode(restore_mode), PATIENCE).is_some() {
++                                    if let Some(work) = lock().as_mut() { work.enforced_mode = Some(restore_mode); }
++                                }
++                            }
++                        }
++                        let missing_1b4c = spec.code != "RC71L" && asus::hid::gamepad_present() == Some(false);
++                        if was_auto_disabled || !ctrl_prefs.embedded_enabled || missing_1b4c {
++                            if asus::hid::set_embedded_controller(true, Some((&ctrl_prefs, spec.trigger_motors))) {
++                                if let Some(work) = lock().as_mut() {
++                                    work.note.controller.get_or_insert_with(Default::default).embedded_enabled = true;
++                                    work.save();
++                                }
++                            }
++                        }
++                        let _ = app.emit("aster:dock", serde_json::json!({ "docked": false, "summary": "Undocked — handheld mode restored" }));
++                        announce(&app);
++                    }
++                    continue;
++                }
++
++                // ── EXTERNAL CONTROLLER HANDOFF WHILE DOCKED ─────────────────────
++                if !was_docked { continue; }
++                let (board, app, dock_prefs, ctrl_prefs, manual_override, auto_disabled) = {
++                    let guard = lock();
++                    let Some(work) = guard.as_ref() else { break };
++                    (
++                        work.board,
++                        work.app.clone(),
++                        work.note.dock.clone().unwrap_or_default(),
++                        work.note.controller.clone().unwrap_or_default(),
++                        work.manual_ctrl_override,
++                        work.auto_disabled_ctrl,
++                    )
++                };
++                if !dock_prefs.auto_controller || manual_override { continue; }
++                let Board::Asus(_, _, spec) = board else { break };
++                let builtin_on = asus::hid::gamepad_present().unwrap_or(ctrl_prefs.embedded_enabled);
++                let ext_count = crate::guide::external_controller_count(builtin_on);
++                if ext_count > 0 {
++                    ext_gone_since = None;
++                    if builtin_on && !auto_disabled {
++                        crate::log::info("handheld: external controller connected while docked, pausing built-in gamepad");
++                        if asus::hid::set_embedded_controller(false, None) {
++                            if let Some(work) = lock().as_mut() {
++                                work.auto_disabled_ctrl = true;
++                                work.note.controller.get_or_insert_with(Default::default).embedded_enabled = false;
++                                work.save();
++                            }
++                            let _ = app.emit("aster:dock", serde_json::json!({
++                                "docked": true,
++                                "summary": "External controller active — built-in gamepad paused"
++                            }));
++                            announce(&app);
++                        }
++                    }
++                } else if auto_disabled {
++                    // 2.5 s debounce before re-enabling so a brief Bluetooth drop doesn't bounce.
++                    let since = *ext_gone_since.get_or_insert_with(Instant::now);
++                    if since.elapsed() >= Duration::from_millis(2500) {
++                        ext_gone_since = None;
++                        crate::log::info("handheld: external controller disconnected, restoring built-in gamepad");
++                        if asus::hid::set_embedded_controller(true, Some((&ctrl_prefs, spec.trigger_motors))) {
++                            if let Some(work) = lock().as_mut() {
++                                work.auto_disabled_ctrl = false;
++                                work.note.controller.get_or_insert_with(Default::default).embedded_enabled = true;
++                                work.save();
++                            }
++                            let _ = app.emit("aster:dock", serde_json::json!({
++                                "docked": true,
++                                "summary": "Built-in controller restored"
++                            }));
++                            announce(&app);
++                        }
++                    }
++                }
++            }
++        });
 +    }
 +
 +    pub(super) fn set_trigger_range(full: u8) -> Option<Status> {
@@ -1138,28 +1603,38 @@ index 5bcc9e6..91ae5cd 100644
 +    }
 +
 +    pub(super) fn set_armoury_control(pause_armoury: bool) -> Result<Status, String> {
-+        let (board, data_dir, app, active_watts) = {
++        let (board, data_dir, app, active_watts, active_rails) = {
 +            let guard = lock();
 +            let work = guard.as_ref().ok_or("Handheld controls are not initialized")?;
 +            let Board::Asus(_, _, spec) = work.board else { return Err("Only available on ROG Ally devices".into()); };
 +            let data_dir = work.file.parent().unwrap_or_else(|| Path::new(".")).to_owned();
-+            let watts = work.note.applied.and(work.note.chosen)
-+                .or_else(|| work.enforced_mode.map(|m| spec.watts_for_mode(m, on_charger())));
-+            (work.board, data_dir, work.app.clone(), watts)
++            let plugged = on_charger();
++            let (watts, rails) = if let Some(w) = work.note.applied.and(work.note.chosen) {
++                (Some(w), None)
++            } else if let Some(m) = work.enforced_mode {
++                (Some(spec.watts_for_mode(m, plugged)), spec.mode_rails(m, plugged))
++            } else {
++                (None, None)
++            };
++            (work.board, data_dir, work.app.clone(), watts, rails)
 +        };
 +        if pause_armoury {
 +            asus::armoury::pause(&data_dir)?;
++            // Put controller cleanly in Gamepad mode in case Armoury Crate left it in Auto/Desktop mode.
++            let _ = asus::hid::ensure_gamepad_mode();
 +            // Re-lock current mode/watts cleanly so there is no power drop during handover.
 +            if let (Board::Asus(limits, boost, _), Some(watts)) = (board, active_watts) {
-+                let _ = asus::enforce_watts(limits, boost, watts);
++                let _ = asus::enforce_watts(limits, boost, watts, active_rails);
 +            }
 +        } else {
 +            asus::armoury::restore(&data_dir, true)?;
 +        }
 +        let now = device(board, Order::Read, PATIENCE).ok_or("Could not read device status")?;
 +        let status = {
-+            let guard = lock();
-+            let work = guard.as_ref().ok_or("Handheld controls are not initialized")?;
++            let mut guard = lock();
++            let work = guard.as_mut().ok_or("Handheld controls are not initialized")?;
++            work.note.armoury_control = Some(pause_armoury);
++            work.save();
 +            work.status(&now)
 +        };
 +        announce(&app);
@@ -1169,16 +1644,73 @@ index 5bcc9e6..91ae5cd 100644
      /// The player's limit again: at the start, after a sleep, with the charger plugged or unplugged. True when there is
      /// nothing left to do.
      fn resume(why: &str) -> bool {
-@@ -485,7 +1134,7 @@ mod power {
+@@ -485,13 +1516,64 @@ mod power {
              Err(error) => return crate::log::warn(&format!("handheld: the power limit written down cannot be read, left alone this time ({error})")),
          };
          let waiting = note.chosen.is_some() || note.applied.is_some();
 -        *lock() = Some(Work { app: app.clone(), file, board, note });
-+        *lock() = Some(Work { app: app.clone(), file, board, note, enforced_mode: None });
++        let want_armoury_pause = matches!(board, Board::Asus(..)) && note.armoury_control != Some(false);
++        let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_owned();
++        let saved_prefs = note.controller.clone();
++        *lock() = Some(Work {
++            app: app.clone(),
++            file,
++            board,
++            note,
++            enforced_mode: None,
++            manual_layout_override: false,
++            manual_ctrl_override: false,
++            auto_disabled_ctrl: false,
++        });
          follow_charger();
          if waiting { resume_later(Duration::ZERO, "Aster started"); }
++        if let Board::Asus(_, _, spec) = board {
++            start_ally_dock_watcher();
++            let app_clone = app.clone();
++            let _ = std::thread::Builder::new().name("handheld-startup".into()).spawn(move || {
++                // Recover a built-in controller left disabled from a previous crash or unexpected shutdown.
++                // On Original ROG Ally (RC71L) only recover if Aster itself turned it off (mouse mode also hides 045E:028E).
++                let was_off = saved_prefs.as_ref().is_some_and(|c| !c.embedded_enabled);
++                let missing_1b4c = spec.code != "RC71L" && asus::hid::gamepad_present() == Some(false);
++                if was_off || missing_1b4c {
++                    crate::log::info("handheld: built-in controller found disabled at startup, re-enabling");
++                    let prefs = saved_prefs.unwrap_or_default();
++                    if asus::hid::set_embedded_controller(true, Some((&prefs, spec.trigger_motors))) {
++                        if let Some(work) = lock().as_mut() {
++                            work.note.controller.get_or_insert_with(Default::default).embedded_enabled = true;
++                            work.save();
++                        }
++                        announce(&app_clone);
++                    }
++                }
++                // Enable Aster exclusive power control by default on ROG Ally devices (auto-restores Armoury Crate on exit).
++                if want_armoury_pause {
++                    std::thread::sleep(Duration::from_millis(1200));
++                    let (installed, paused) = asus::armoury::status();
++                    if installed && !paused {
++                        match asus::armoury::pause(&data_dir) {
++                            Ok(()) => {
++                                let _ = asus::hid::ensure_gamepad_mode();
++                                crate::log::info("handheld: Aster power control enabled by default on ROG Ally");
++                                announce(&app_clone);
++                            }
++                            Err(err) => {
++                                crate::log::info(&format!("handheld: default Armoury Crate handover skipped ({err})"));
++                            }
++                        }
++                    }
++                }
++            });
++        }
      }
-@@ -504,7 +1153,16 @@ mod power {
+ 
+     pub(crate) fn stop() {
+         if !here() { return; }
++        DOCK_STOP.store(true, Ordering::Release);
+         CHANGE.fetch_add(1, Ordering::AcqRel);
+         let asked = Instant::now();
+         // Closing never waits for a device that takes its time: what is written down is undone at the next start.
+@@ -504,7 +1586,17 @@ mod power {
              }
          };
          // Taken away: nothing is changed any more after the maker's limits went back.
@@ -1186,9 +1718,10 @@ index 5bcc9e6..91ae5cd 100644
 +        if let Some(mut work) = guard.take() {
 +            let data_dir = work.file.parent().unwrap_or_else(|| Path::new(".")).to_owned();
 +            work.give_back("Aster is closing", Duration::from_secs(3));
-+            if matches!(work.board, Board::Asus(..)) {
-+                if work.note.controller.as_ref().is_some_and(|c| !c.embedded_enabled) {
-+                    let _ = asus::hid::set_embedded_controller(true);
++            if let Board::Asus(_, _, spec) = work.board {
++                let prefs = work.note.controller.clone().unwrap_or_default();
++                if !prefs.embedded_enabled || asus::hid::gamepad_present() == Some(false) {
++                    let _ = asus::hid::set_embedded_controller(true, Some((&prefs, spec.trigger_motors)));
 +                }
 +                let _ = asus::armoury::restore(&data_dir, false);
 +            }
@@ -1196,7 +1729,7 @@ index 5bcc9e6..91ae5cd 100644
      }
  
      /// Windows gives a program two seconds here: enough for ASUS' device, not for the elevated task. A Legion Go keeps
-@@ -512,7 +1170,10 @@ mod power {
+@@ -512,7 +1604,10 @@ mod power {
      pub(crate) fn sleeping() {
          if !matches!(board(), Some(Board::Asus(..))) { return; }
          CHANGE.fetch_add(1, Ordering::AcqRel);
@@ -1208,7 +1741,7 @@ index 5bcc9e6..91ae5cd 100644
      }
  
      pub(crate) fn woke() {
-@@ -540,9 +1201,21 @@ mod power {
+@@ -540,9 +1635,21 @@ mod power {
              let charger = on_charger();
              if CHARGER.swap(charger, Ordering::AcqRel) == charger { return; }
              *last() = None;
@@ -1233,23 +1766,29 @@ index 5bcc9e6..91ae5cd 100644
              drop(guard);
              resume(if charger { "the charger was plugged in" } else { "the charger was unplugged" });
          });
-@@ -648,12 +1321,12 @@ mod tests {
+@@ -648,15 +1755,15 @@ mod tests {
              ("LENOVO", "83DE", "LENOVO", "LNVNB161216"), ("ZOTAC", "ZBOX-EN374070C", "ZOTAC", "ZBOX"), ("", "", "", "")] {
              assert_eq!(board_of(maker, product, board_maker, board), None, "{product}");
          }
 -        let watts = |board: &str| match board_of(ASUS, "", ASUS, board) { Some(Board::Asus(limits, boost)) => Some((limits, boost)), _ => None };
--        assert_eq!(watts("RC71L"), Some((Limits { min: 7, battery: 25, charger: 30 }, [15, 15])));
 +        let watts = |board: &str| match board_of(ASUS, "", ASUS, board) { Some(Board::Asus(limits, boost, _)) => Some((limits, boost)), _ => None };
-+        assert_eq!(watts("RC71L"), Some((Limits { min: 7, battery: 25, charger: 35 }, [15, 15])));
-         assert_eq!(watts("RC72LA"), watts("RC71L"));
-         assert_eq!(watts("RC73XA"), Some((Limits { min: 7, battery: 25, charger: 35 }, [14, 19])));
+         assert_eq!(watts("RC71L"), Some((Limits { min: 7, battery: 25, charger: 30 }, [15, 15])));
+-        assert_eq!(watts("RC72LA"), watts("RC71L"));
+-        assert_eq!(watts("RC73XA"), Some((Limits { min: 7, battery: 25, charger: 35 }, [14, 19])));
++        assert_eq!(watts("RC72LA"), Some((Limits { min: 7, battery: 25, charger: 35 }, [15, 15])));
++        assert_eq!(watts("RC73XA"), Some((Limits { min: 5, battery: 25, charger: 35 }, [14, 19])));
          assert_eq!(watts("RC74XA"), watts("RC73XA"));
 -        assert_eq!(watts("RC73YA"), Some((Limits { min: 7, battery: 20, charger: 20 }, [14, 19])));
-+        assert_eq!(watts("RC73YA"), Some((Limits { min: 7, battery: 20, charger: 35 }, [14, 19])));
-         // The code is in the name of the PC too. One nobody has measured yet has its program only.
+-        // The code is in the name of the PC too. One nobody has measured yet has its program only.
++        assert_eq!(watts("RC73YA"), Some((Limits { min: 6, battery: 20, charger: 20 }, [14, 19])));
++        // The code is in the name of the PC too. A future RC7x Ally gets safe 7-20 W support.
          assert_eq!(board_of(ASUS, "ROG Xbox Ally RC73YA_RC73YA", "", ""), board_of(ASUS, "", ASUS, "RC73YA"));
-         assert_eq!(board_of(ASUS, "", ASUS, "RC75XA"), Some(Board::Programs));
-@@ -668,7 +1341,7 @@ mod tests {
+-        assert_eq!(board_of(ASUS, "", ASUS, "RC75XA"), Some(Board::Programs));
++        assert_eq!(watts("RC75XA"), Some((Limits { min: 7, battery: 20, charger: 20 }, [15, 15])));
+         for product in ["83E1", "83L3", "83N6", "83Q2", "83Q3", "83N0", "83N1"] { assert!(matches!(board_of("LENOVO", product, "LENOVO", ""), Some(Board::Lenovo(_))), "{product}"); }
+         for (maker, product) in [("Micro-Star International Co., Ltd.", "Claw 8 AI+ A2VM"), ("AYANEO", "AYANEO 2S"), ("GPD", "G1618-04"),
+             ("ONE-NETBOOK", "ONEXPLAYER X1 A"), ("AOKZOE", "AOKZOE A1 Pro"), ("ZOTAC", "ZOTAC GAMING ZONE")] {
+@@ -668,7 +1775,7 @@ mod tests {
      #[test]
      fn the_range_of_every_model_makes_sense() {
          for (maker, product, board) in [("ASUS", "", "RC71L"), ("ASUS", "", "RC72LA"), ("ASUS", "", "RC73XA"), ("ASUS", "", "RC73YA"), ("LENOVO", "83E1", ""), ("LENOVO", "83L3", ""), ("LENOVO", "83N0", "")] {
@@ -1259,7 +1798,7 @@ index 5bcc9e6..91ae5cd 100644
          }
      }
 diff --git a/src-tauri/src/handheld_asus.rs b/src-tauri/src/handheld_asus.rs
-index 6430a71..3fa8967 100644
+index 6430a71..285a8d4 100644
 --- a/src-tauri/src/handheld_asus.rs
 +++ b/src-tauri/src/handheld_asus.rs
 @@ -3,13 +3,17 @@
@@ -1282,7 +1821,7 @@ index 6430a71..3fa8967 100644
  
  const CONTROL: u32 = 0x0022_240C;
  // "DSTS" and "DEVS", the two methods of the device: read and write.
-@@ -18,14 +22,1124 @@ const WRITE: u32 = 0x5356_4544;
+@@ -18,14 +22,1602 @@ const WRITE: u32 = 0x5356_4544;
  /// Sustained limit, slow boost, fast boost, in the order they are written.
  const RAILS: [u32; 3] = [0x0012_00A3, 0x0012_00A0, 0x0012_00C1];
  const PROFILE: u32 = 0x0012_0075;
@@ -1723,6 +2262,10 @@ index 6430a71..3fa8967 100644
 +        state
 +    }
 +
++    pub(crate) fn invalidate() {
++        *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    }
++
 +    pub(crate) fn read() -> AdlxState {
 +        if let Some((at, state)) = *CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
 +            if at.elapsed() < CACHE_TTL { return state; }
@@ -1771,6 +2314,7 @@ index 6430a71..3fa8967 100644
 +pub(crate) fn adlx_set_vrr(on: bool) -> Option<AdlxState> { adlx::set_vrr(on) }
 +pub(crate) fn adlx_set_fps_limit(fps: u32) -> Option<AdlxState> { adlx::set_fps_limit(fps) }
 +pub(crate) fn adlx_set_3d(feature: &str, on: bool) -> Option<AdlxState> { adlx::set_3d_feature(feature, on) }
++pub(crate) fn adlx_invalidate() { adlx::invalidate(); }
 +
 +/// ASUS ROG Ally VRAM (UMA frame buffer) allocation via ATKACPI, following Scarlett's `AsusVideoMemory`.
 +/// Supports both the newer firmware-listed setting (`0x000600C4`) and the older fixed-table setting
@@ -1966,7 +2510,41 @@ index 6430a71..3fa8967 100644
 +        data_dir.join("handheld-scripts")
 +    }
 +
++    fn is_elevated() -> bool {
++        use windows_sys::Win32::Foundation::CloseHandle;
++        use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
++        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
++        unsafe {
++            let mut token = std::ptr::null_mut();
++            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
++                return false;
++            }
++            let mut elev = std::mem::zeroed::<TOKEN_ELEVATION>();
++            let mut len = 0u32;
++            let ok = GetTokenInformation(
++                token,
++                TokenElevation,
++                (&mut elev as *mut TOKEN_ELEVATION).cast(),
++                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
++                &mut len,
++            ) != 0;
++            CloseHandle(token);
++            ok && elev.TokenIsElevated != 0
++        }
++    }
++
 +    fn run_elevated_script(script_path: &Path) -> Result<(), String> {
++        if is_elevated() {
++            use std::os::windows::process::CommandExt;
++            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
++            std::process::Command::new("powershell.exe")
++                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
++                .arg(script_path)
++                .creation_flags(CREATE_NO_WINDOW)
++                .spawn()
++                .map_err(|e| format!("Failed to start PowerShell script: {e}"))?;
++            return Ok(());
++        }
 +        use windows_sys::Win32::UI::Shell::ShellExecuteW;
 +        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 +        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
@@ -2024,10 +2602,12 @@ index 6430a71..3fa8967 100644
 +Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue
 +"#
 +        );
-+        // Never wait on Stop-Service (Armoury Crate's service can ignore stop requests for minutes,
-+        // per Scarlett's ServiceScripts): issue async sc stop, give 1.2 s grace, then end the service PID.
++        // Start the PID watchdog BEFORE disabling services so Armoury Crate is guaranteed to recover
++        // even if Aster exits or crashes mid-handover. Never wait on Stop-Service (it can hang for minutes):
++        // issue async sc stop, give 1.2 s grace, then end the service PID cleanly.
 +        let pause_code = format!(
 +r#"$ErrorActionPreference = 'SilentlyContinue'
++Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{watchdog_ps}' -WindowStyle Hidden
 +$services = @('ArmouryCrateSEService', 'ArmouryCrateControlInterface')
 +$procs = @('ArmouryCrateSE', 'ArmouryCrateSE.Service', 'ArmouryCrateSE.UserSessionHelper')
 +foreach ($name in $services) {{
@@ -2044,7 +2624,6 @@ index 6430a71..3fa8967 100644
 +foreach ($p in $procs) {{
 +    Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 +}}
-+Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{watchdog_ps}' -WindowStyle Hidden
 +"#
 +        );
 +        std::fs::write(&watchdog_path, watchdog_code).map_err(|e| format!("Failed to write watchdog: {e}"))?;
@@ -2094,22 +2673,29 @@ index 6430a71..3fa8967 100644
 +    }
 +}
 +
-+/// Direct ASUS ROG Ally controller chip HID protocol (VID 0x0B05, PID 0x1B4C / 0x1ABE,
-+/// Usage Page 0xFF31, Usage 0x76, 64-byte feature reports) for Stick RGB, grip & impulse
-+/// trigger vibration, stick deadzones, M1/M2 back button remapping, and embedded controller toggle.
-+/// Protocol verified against Scarlett (`AllyController.cs`, `StickLightingReports.cs`, `ControllerFeel.cs`, `AllyChipReports.cs`).
++/// Direct ASUS ROG Ally controller chip HID protocol (VID 0x0B05, PID 0x1B4C on Ally X / Xbox Allys,
++/// PID 0x1ABE on Original ROG Ally; Usage Page 0xFF31, Usage 0x76, 64-byte feature reports) for Stick RGB
++/// (with 0x5D Aura brightness fallback), grip & impulse trigger vibration, stick deadzones, trigger actuation,
++/// M1/M2 back button remapping, and rock-solid embedded controller toggle with USB re-enumeration recovery.
++/// Protocol verified against Scarlett (`AllyController.cs`, `AllyReadiness.cs`, `AllyOwnGamepad.cs`,
++/// `AllyFactoryLayout.cs`, `StickLightingReports.cs`, `ControllerFeel.cs`, `AllyChipReports.cs`).
 +pub(crate) mod hid {
++    use crate::handheld::AllyControllerPrefs;
 +    use std::ffi::c_void;
 +    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 +    use std::ptr::{null, null_mut};
++    use std::sync::atomic::{AtomicBool, Ordering};
 +    use std::sync::Mutex;
++    use std::time::{Duration, Instant};
 +    use windows_sys::core::GUID;
 +    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 +    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 +
 +    const REPORT_LEN: usize = 64;
 +    const REPORT_ID: u8 = 0x5A;
++    const AURA_REPORT_ID: u8 = 0x5D;
 +    const CODE_PAGE: u8 = 0xD1;
++    const CMD_CHECK_READY: u8 = 0x0A;
 +
 +    #[repr(C)]
 +    struct SpDeviceInterfaceData {
@@ -2139,6 +2725,12 @@ index 6430a71..3fa8967 100644
 +        number_feature_data_indices: u16,
 +    }
 +
++    #[repr(C)]
++    struct DevPropKey {
++        fmtid: GUID,
++        pid: u32,
++    }
++
 +    #[link(name = "hid")]
 +    extern "system" {
 +        fn HidD_GetHidGuid(hid_guid: *mut GUID);
@@ -2146,6 +2738,7 @@ index 6430a71..3fa8967 100644
 +        fn HidD_FreePreparsedData(data: *mut c_void) -> u8;
 +        fn HidP_GetCaps(data: *mut c_void, caps: *mut HidpCaps) -> i32;
 +        fn HidD_SetFeature(handle: *mut c_void, report: *const u8, len: u32) -> u8;
++        fn HidD_GetFeature(handle: *mut c_void, report: *mut u8, len: u32) -> u8;
 +    }
 +
 +    #[link(name = "setupapi")]
@@ -2156,13 +2749,27 @@ index 6430a71..3fa8967 100644
 +        fn SetupDiDestroyDeviceInfoList(set: isize) -> i32;
 +    }
 +
-+    fn open_chip() -> Option<OwnedHandle> {
++    #[link(name = "cfgmgr32")]
++    extern "system" {
++        fn CM_Get_Device_ID_List_SizeW(size: *mut u32, filter: *const u16, flags: u32) -> u32;
++        fn CM_Get_Device_ID_ListW(filter: *const u16, buffer: *mut u16, length: u32, flags: u32) -> u32;
++        fn CM_Locate_DevNodeW(node: *mut u32, id: *const u16, flags: u32) -> u32;
++        fn CM_Get_DevNode_PropertyW(node: u32, key: *const DevPropKey, prop_type: *mut u32, buffer: *mut u8, size: *mut u32, flags: u32) -> u32;
++    }
++
++    static HID_GATE: Mutex<()> = Mutex::new(());
++    static READY: AtomicBool = AtomicBool::new(false);
++    static PRESENT_EVER: AtomicBool = AtomicBool::new(false);
++
++    /// Lists every currently present HID interface path belonging to an ASUS Ally controller chip
++    /// (`0B05:1B4C` on Ally X / Xbox Allys, `0B05:1ABE` on Original ROG Ally).
++    fn ally_hid_paths() -> Vec<String> {
++        let mut paths = Vec::new();
 +        unsafe {
 +            let mut guid = GUID::from_u128(0);
 +            HidD_GetHidGuid(&mut guid);
 +            let set = SetupDiGetClassDevsW(&guid, null(), null_mut(), 0x12 /* DIGCF_PRESENT | DIGCF_DEVICEINTERFACE */);
-+            if set == 0 || set == -1 { return None; }
-+            let mut found = None;
++            if set == 0 || set == -1 { return paths; }
 +            let mut index = 0u32;
 +            loop {
 +                let mut did = SpDeviceInterfaceData {
@@ -2177,7 +2784,6 @@ index 6430a71..3fa8967 100644
 +                SetupDiGetDeviceInterfaceDetailW(set, &mut did, null_mut(), 0, &mut req_size, null_mut());
 +                if req_size < 8 || req_size > 4096 { continue; }
 +                let mut buf = vec![0u8; req_size as usize];
-+                // On x64 Windows, SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 (4-byte u32 + 2-byte WCHAR + 2-byte pad).
 +                let cb_size: u32 = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
 +                buf[0..4].copy_from_slice(&cb_size.to_le_bytes());
 +                if SetupDiGetDeviceInterfaceDetailW(set, &mut did, buf.as_mut_ptr().cast(), req_size, null_mut(), null_mut()) == 0 {
@@ -2187,7 +2793,77 @@ index 6430a71..3fa8967 100644
 +                let end = wide_slice.iter().position(|&c| c == 0).unwrap_or(wide_slice.len());
 +                let path_str = String::from_utf16_lossy(&wide_slice[..end]);
 +                let lower = path_str.to_ascii_lowercase();
-+                if !lower.contains("vid_0b05&pid_1b4c") && !lower.contains("vid_0b05&pid_1abe") { continue; }
++                if lower.contains("vid_0b05&pid_1b4c") || lower.contains("vid_0b05&pid_1abe") {
++                    paths.push(path_str);
++                }
++            }
++            SetupDiDestroyDeviceInfoList(set);
++        }
++        paths
++    }
++
++    /// Checks whether the Original ROG Ally's separate built-in Xbox 360 gamepad (`USB\VID_045E&PID_028E\`)
++    /// is currently present inside the local machine container (matching Scarlett's `Xbox360Pads.BuiltInPresent`).
++    fn builtin_xbox360_present() -> Option<bool> {
++        const FLAGS: u32 = 0x1 | 0x100; // CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT
++        let filter: Vec<u16> = "USB\0".encode_utf16().collect();
++        unsafe {
++            let mut size = 0u32;
++            if CM_Get_Device_ID_List_SizeW(&mut size, filter.as_ptr(), FLAGS) != 0 || size == 0 {
++                return None;
++            }
++            let mut buf = vec![0u16; size as usize];
++            if CM_Get_Device_ID_ListW(filter.as_ptr(), buf.as_mut_ptr(), size, FLAGS) != 0 {
++                return None;
++            }
++            // DEVPKEY_Device_InLocalMachineContainer = {8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}, 4
++            let key = DevPropKey {
++                fmtid: GUID::from_u128(0x8c7ed206_3f8a_4827_b3ab_ae9e1faefc6c),
++                pid: 4,
++            };
++            for slice in buf.split(|&c| c == 0) {
++                if slice.is_empty() { continue; }
++                let id = String::from_utf16_lossy(slice);
++                if !id.to_ascii_uppercase().starts_with(r"USB\VID_045E&PID_028E\") { continue; }
++                let id_z: Vec<u16> = slice.iter().copied().chain([0]).collect();
++                let mut node = 0u32;
++                if CM_Locate_DevNodeW(&mut node, id_z.as_ptr(), 0) != 0 { continue; }
++                let mut prop_type = 0u32;
++                let mut val = [0u8; 4];
++                let mut val_len = val.len() as u32;
++                if CM_Get_DevNode_PropertyW(node, &key, &mut prop_type, val.as_mut_ptr(), &mut val_len, 0) == 0
++                    && val_len >= 1 && val[0] != 0
++                {
++                    return Some(true);
++                }
++            }
++            Some(false)
++        }
++    }
++
++    /// Returns real Windows hardware presence of the built-in Ally gamepad:
++    /// - `Some(true)`: built-in gamepad is active in Windows right now.
++    /// - `Some(false)`: controller chip is present, built-in gamepad is disconnected/disabled.
++    /// - `None`: no Ally controller chip detected or could not query.
++    pub(crate) fn gamepad_present() -> Option<bool> {
++        let paths = ally_hid_paths();
++        if paths.is_empty() { return None; }
++        let mut separate = false;
++        for path in &paths {
++            let lower = path.to_ascii_lowercase();
++            if lower.contains("&ig_") { return Some(true); }
++            if lower.contains("vid_0b05&pid_1abe") { separate = true; }
++        }
++        if separate {
++            builtin_xbox360_present()
++        } else {
++            Some(false)
++        }
++    }
++
++    fn open_config_from(paths: &[String]) -> Option<OwnedHandle> {
++        unsafe {
++            for path_str in paths {
 +                let wide_z: Vec<u16> = path_str.encode_utf16().chain([0]).collect();
 +                let handle = CreateFileW(
 +                    wide_z.as_ptr(),
@@ -2206,57 +2882,16 @@ index 6430a71..3fa8967 100644
 +                    let ok = HidP_GetCaps(pd, &mut caps) >= 0;
 +                    HidD_FreePreparsedData(pd);
 +                    if ok && caps.usage_page == 0xFF31 && caps.usage == 0x76 && caps.feature_report_byte_length as usize == REPORT_LEN {
-+                        found = Some(owned);
-+                        break;
++                        return Some(owned);
 +                    }
 +                }
 +            }
-+            SetupDiDestroyDeviceInfoList(set);
-+            found
 +        }
++        None
 +    }
 +
-+    static CHIP_LOCK: Mutex<Option<OwnedHandle>> = Mutex::new(None);
-+    static PRESENT_CACHE: Mutex<Option<bool>> = Mutex::new(None);
-+
-+    fn send_reports(reports: &[[u8; REPORT_LEN]]) -> bool {
-+        let mut guard = CHIP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-+        let mut opened_fresh = false;
-+        if guard.is_none() {
-+            *guard = open_chip();
-+            opened_fresh = true;
-+        }
-+        let send_all = |h: &OwnedHandle| -> bool {
-+            let mut ok = true;
-+            for rep in reports {
-+                if unsafe { HidD_SetFeature(h.as_raw_handle(), rep.as_ptr(), REPORT_LEN as u32) } == 0 {
-+                    ok = false;
-+                }
-+            }
-+            ok
-+        };
-+        if let Some(ref handle) = *guard {
-+            if send_all(handle) { return true; }
-+        }
-+        if !opened_fresh {
-+            *guard = open_chip();
-+            if let Some(ref handle) = *guard {
-+                return send_all(handle);
-+            }
-+        }
-+        *guard = None;
-+        false
-+    }
-+
-+    pub(crate) fn present() -> bool {
-+        if let Some(cached) = *PRESENT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
-+            if cached { return true; }
-+        }
-+        let mut guard = CHIP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-+        if guard.is_none() { *guard = open_chip(); }
-+        let yes = guard.is_some();
-+        *PRESENT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(yes);
-+        yes
++    fn open_config() -> Option<OwnedHandle> {
++        open_config_from(&ally_hid_paths())
 +    }
 +
 +    fn greeting(report_id: u8) -> [u8; REPORT_LEN] {
@@ -2265,6 +2900,114 @@ index 6430a71..3fa8967 100644
 +        let text = b"ASUS Tech.Inc.";
 +        buf[1..1 + text.len()].copy_from_slice(text);
 +        buf
++    }
++
++    fn set_feature(handle: &OwnedHandle, report: &[u8]) -> bool {
++        unsafe { HidD_SetFeature(handle.as_raw_handle(), report.as_ptr(), report.len() as u32) != 0 }
++    }
++
++    fn query_cmd(handle: &OwnedHandle, cmd: u8) -> Option<[u8; REPORT_LEN]> {
++        let mut req = [0u8; REPORT_LEN];
++        req[0] = REPORT_ID; req[1] = CODE_PAGE; req[2] = cmd; req[3] = 1;
++        if !set_feature(handle, &req) { return None; }
++        let mut reply = [0u8; REPORT_LEN];
++        reply[0] = REPORT_ID;
++        let ok = unsafe { HidD_GetFeature(handle.as_raw_handle(), reply.as_mut_ptr(), REPORT_LEN as u32) != 0 };
++        (ok && reply[2] == cmd).then_some(reply)
++    }
++
++    /// Cold-boot readiness handshake (required on Original ROG Ally `RC71L` and after USB re-enumeration,
++    /// matching Scarlett's `AllyReadiness`).
++    fn ensure_ready(handle: &OwnedHandle) -> bool {
++        let was_ready = READY.load(Ordering::Acquire);
++        if !was_ready {
++            let _ = set_feature(handle, &greeting(REPORT_ID));
++        }
++        for attempt in 0..6 {
++            if query_cmd(handle, CMD_CHECK_READY).is_some() {
++                READY.store(true, Ordering::Release);
++                return true;
++            }
++            if attempt == 0 && was_ready {
++                let _ = set_feature(handle, &greeting(REPORT_ID));
++            }
++            if attempt < 5 {
++                std::thread::sleep(Duration::from_millis(2));
++            }
++        }
++        // Fallback: some firmware revisions take writes after greeting even if 0x0A isn't answered.
++        let _ = set_feature(handle, &greeting(REPORT_ID));
++        READY.store(false, Ordering::Release);
++        true
++    }
++
++    /// Sends 0x5D Aura reports to whichever `0xFF31` collection accepts them (helps brightness dimming
++    /// on Original ROG Ally and newer firmware). Best-effort; ignored if no collection declares 0x5D.
++    fn send_aura_reports(paths: &[String], reports: &[[u8; REPORT_LEN]]) {
++        if reports.is_empty() { return; }
++        unsafe {
++            for path_str in paths {
++                let wide_z: Vec<u16> = path_str.encode_utf16().chain([0]).collect();
++                let handle = CreateFileW(
++                    wide_z.as_ptr(),
++                    GENERIC_READ | GENERIC_WRITE,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE,
++                    null(),
++                    OPEN_EXISTING,
++                    0,
++                    null_mut(),
++                );
++                if handle == INVALID_HANDLE_VALUE { continue; }
++                let owned = OwnedHandle::from_raw_handle(handle);
++                let mut pd = null_mut();
++                if HidD_GetPreparsedData(owned.as_raw_handle(), &mut pd) != 0 && !pd.is_null() {
++                    let mut caps = std::mem::zeroed::<HidpCaps>();
++                    let ok = HidP_GetCaps(pd, &mut caps) >= 0;
++                    HidD_FreePreparsedData(pd);
++                    let size = caps.feature_report_byte_length as usize;
++                    if ok && caps.usage_page == 0xFF31 && size > 1 {
++                        let mut first = vec![0u8; size];
++                        let n = size.min(REPORT_LEN);
++                        first[..n].copy_from_slice(&reports[0][..n]);
++                        if set_feature(&owned, &first) {
++                            for rep in &reports[1..] {
++                                let mut buf = vec![0u8; size];
++                                buf[..n].copy_from_slice(&rep[..n]);
++                                let _ = set_feature(&owned, &buf);
++                            }
++                            return;
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    fn send_reports(reports: &[[u8; REPORT_LEN]]) -> bool {
++        let _gate = HID_GATE.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(handle) = open_config() else {
++            READY.store(false, Ordering::Release);
++            return false;
++        };
++        ensure_ready(&handle);
++        let mut ok = true;
++        for rep in reports {
++            if !set_feature(&handle, rep) {
++                ok = false;
++            }
++        }
++        ok
++    }
++
++    pub(crate) fn present() -> bool {
++        if PRESENT_EVER.load(Ordering::Acquire) { return true; }
++        let _gate = HID_GATE.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(handle) = open_config() {
++            let _ = ensure_ready(&handle);
++            PRESENT_EVER.store(true, Ordering::Release);
++            return true;
++        }
++        false
 +    }
 +
 +    fn color_rgb(id: &str) -> (u8, u8, u8) {
@@ -2321,68 +3064,342 @@ index 6430a71..3fa8967 100644
 +        let mut apply_cmd = [0u8; REPORT_LEN];
 +        apply_cmd[0] = REPORT_ID; apply_cmd[1] = 0xB4;
 +
-+        send_reports(&[greeting(REPORT_ID), mask, bright, eff, set_cmd, apply_cmd])
++        let mut aura_bright = [0u8; REPORT_LEN];
++        aura_bright[0] = AURA_REPORT_ID; aura_bright[1] = 0xBA; aura_bright[2] = 0xC5; aura_bright[3] = 0xC4; aura_bright[4] = chip_level;
++
++        let _gate = HID_GATE.lock().unwrap_or_else(|e| e.into_inner());
++        let paths = ally_hid_paths();
++        let Some(handle) = open_config_from(&paths) else {
++            READY.store(false, Ordering::Release);
++            return false;
++        };
++        ensure_ready(&handle);
++        let mut ok = true;
++        for rep in [&mask, &bright, &eff, &set_cmd, &apply_cmd] {
++            if !set_feature(&handle, rep) { ok = false; }
++        }
++        drop(handle);
++        send_aura_reports(&paths, &[greeting(AURA_REPORT_ID), aura_bright]);
++        ok
 +    }
 +
-+    pub(crate) fn set_vibration(grip_pct: u8, trigger_pct: Option<u8>) -> bool {
++    fn vibration_reports(grip_pct: u8, trigger_pct: Option<u8>) -> Vec<[u8; REPORT_LEN]> {
 +        let g = grip_pct.min(100);
 +        let mut grip = [0u8; REPORT_LEN];
 +        grip[0] = REPORT_ID; grip[1] = CODE_PAGE; grip[2] = 0x06; grip[3] = 0x02; grip[4] = g; grip[5] = g;
++        let mut out = vec![grip];
 +        if let Some(t) = trigger_pct {
 +            let tv = t.min(100);
 +            let mut trig = [0u8; REPORT_LEN];
 +            trig[0] = REPORT_ID; trig[1] = CODE_PAGE; trig[2] = 0x1C; trig[3] = 0x02; trig[4] = tv; trig[5] = tv;
-+            send_reports(&[greeting(REPORT_ID), grip, trig])
-+        } else {
-+            send_reports(&[greeting(REPORT_ID), grip])
++            out.push(trig);
 +        }
++        out
 +    }
 +
-+    pub(crate) fn set_deadzone(inner_pct: u8) -> bool {
++    pub(crate) fn set_vibration(grip_pct: u8, trigger_pct: Option<u8>) -> bool {
++        let reps = vibration_reports(grip_pct, trigger_pct);
++        send_reports(&reps)
++    }
++
++    fn deadzone_report(inner_pct: u8) -> [u8; REPORT_LEN] {
 +        let inner = inner_pct.min(40);
 +        let mut rep = [0u8; REPORT_LEN];
 +        rep[0] = REPORT_ID; rep[1] = CODE_PAGE; rep[2] = 0x04; rep[3] = 0x04;
 +        rep[4] = inner; rep[5] = 100; rep[6] = inner; rep[7] = 100;
-+        send_reports(&[greeting(REPORT_ID), rep])
++        rep
 +    }
 +
-+    /// Trigger actuation range (`0x05`): 100 = full travel, 50 = hair trigger.
-+    pub(crate) fn set_trigger_range(full_pct: u8) -> bool {
++    pub(crate) fn set_deadzone(inner_pct: u8) -> bool {
++        send_reports(&[deadzone_report(inner_pct)])
++    }
++
++    fn trigger_range_report(full_pct: u8) -> [u8; REPORT_LEN] {
 +        let top = full_pct.clamp(20, 100);
 +        let mut rep = [0u8; REPORT_LEN];
 +        rep[0] = REPORT_ID; rep[1] = CODE_PAGE; rep[2] = 0x05; rep[3] = 0x04;
 +        rep[4] = 0; rep[5] = top; rep[6] = 0; rep[7] = top;
-+        send_reports(&[greeting(REPORT_ID), rep])
++        rep
 +    }
 +
-+    fn pad_code(id: &str) -> (u8, u8) {
-+        match id {
-+            "a" => (1, 0x01), "b" => (1, 0x02), "x" => (1, 0x03), "y" => (1, 0x04),
-+            "lb" => (1, 0x05), "rb" => (1, 0x06), "ls" => (1, 0x07), "rs" => (1, 0x08),
-+            "up" => (1, 0x09), "down" => (1, 0x0A), "left" => (1, 0x0B), "right" => (1, 0x0C),
-+            "lt" => (1, 0x0D), "rt" => (1, 0x0E),
-+            _ => (0, 0x00),
-+        }
++    /// Trigger actuation range (`0x05`): 100 = full travel, 50 = hair trigger.
++    pub(crate) fn set_trigger_range(full_pct: u8) -> bool {
++        send_reports(&[trigger_range_report(full_pct)])
++    }
++
++    fn gamepad_mode_report() -> [u8; REPORT_LEN] {
++        let mut mode = [0u8; REPORT_LEN];
++        mode[0] = REPORT_ID; mode[1] = CODE_PAGE; mode[2] = 0x01; mode[3] = 0x01; mode[4] = 0x01;
++        mode
++    }
++
++    fn write_entry(buf: &mut [u8; REPORT_LEN], offset: usize, entry: &[u8]) {
++        buf[offset..offset + entry.len()].copy_from_slice(entry);
++    }
++
++    fn back_button_report(left_m2: &str, right_m1: &str) -> [u8; REPORT_LEN] {
++        let encode = |id: &str, paddle_key: u8| -> ([u8; 3], [u8; 3]) {
++            match id {
++                "default" => ([2, 0, paddle_key], [2, 0, paddle_key]),
++                "a" => ([1, 0x01, 0], [0, 0, 0]),
++                "b" => ([1, 0x02, 0], [0, 0, 0]),
++                "x" => ([1, 0x03, 0], [0, 0, 0]),
++                "y" => ([1, 0x04, 0], [0, 0, 0]),
++                "lb" => ([1, 0x05, 0], [0, 0, 0]),
++                "rb" => ([1, 0x06, 0], [0, 0, 0]),
++                "ls" => ([1, 0x07, 0], [0, 0, 0]),
++                "rs" => ([1, 0x08, 0], [0, 0, 0]),
++                "up" => ([1, 0x09, 0], [0, 0, 0]),
++                "down" => ([1, 0x0A, 0], [0, 0, 0]),
++                "left" => ([1, 0x0B, 0], [0, 0, 0]),
++                "right" => ([1, 0x0C, 0], [0, 0, 0]),
++                "lt" => ([1, 0x0D, 0], [0, 0, 0]),
++                "rt" => ([1, 0x0E, 0], [0, 0, 0]),
++                _ => ([0, 0, 0], [0, 0, 0]),
++            }
++        };
++        let (l_main, l_sec) = encode(left_m2, 0x8E);
++        let (r_main, r_sec) = encode(right_m1, 0x8F);
++        let mut map = [0u8; REPORT_LEN];
++        map[0] = REPORT_ID; map[1] = CODE_PAGE; map[2] = 0x02; map[3] = 0x08; map[4] = 0x2C;
++        write_entry(&mut map, 5, &l_main);
++        write_entry(&mut map, 16, &l_sec);
++        write_entry(&mut map, 27, &r_main);
++        write_entry(&mut map, 38, &r_sec);
++        map
++    }
++
++    /// Forces the Ally controller chip into clean Gamepad mode (`0x5A D1 01 01 01`) so it is
++    /// never left stuck in Armoury Crate's Auto/Desktop/Mouse mode when Aster takes control.
++    pub(crate) fn ensure_gamepad_mode() -> bool {
++        send_reports(&[gamepad_mode_report()])
 +    }
 +
 +    pub(crate) fn set_back_buttons(left_m2: &str, right_m1: &str) -> bool {
-+        let mut mode = [0u8; REPORT_LEN];
-+        mode[0] = REPORT_ID; mode[1] = CODE_PAGE; mode[2] = 0x01; mode[3] = 0x01; mode[4] = 0x01; // Gamepad mode
-+
-+        let (lt, lc) = pad_code(left_m2);
-+        let (rt, rc) = pad_code(right_m1);
-+        let mut map = [0u8; REPORT_LEN];
-+        map[0] = REPORT_ID; map[1] = CODE_PAGE; map[2] = 0x02; map[3] = 0x08; map[4] = 0x2C;
-+        map[5] = lt; if lt == 1 { map[6] = lc; }
-+        map[27] = rt; if rt == 1 { map[28] = rc; }
-+        send_reports(&[greeting(REPORT_ID), mode, map])
++        send_reports(&[gamepad_mode_report(), back_button_report(left_m2, right_m1)])
 +    }
 +
-+    pub(crate) fn set_embedded_controller(enabled: bool) -> bool {
++    fn switch_report(enabled: bool) -> [u8; REPORT_LEN] {
 +        let mut rep = [0u8; REPORT_LEN];
 +        rep[0] = REPORT_ID; rep[1] = CODE_PAGE; rep[2] = 0x0B; rep[3] = 0x01;
 +        rep[4] = if enabled { 1 } else { 2 };
-+        send_reports(&[greeting(REPORT_ID), rep])
++        rep
++    }
++
++    /// Switches the built-in Ally controller off or on, handling USB re-enumeration cleanly:
++    /// - Off: even if `HidD_SetFeature` reports error 31 while the chip re-enumerates on Xbox Allys,
++    ///   verifies hardware gamepad disappearance before reporting success/failure.
++    /// - On: retries up to 10s while the chip re-enumerates, waits for the Windows gamepad interface
++    ///   to return, forces Gamepad mode (`0x01`), and re-applies saved deadzone / trigger range /
++    ///   vibration / back-button settings without clobbering OEM button pairs `0x01..0x06`.
++    pub(crate) fn set_embedded_controller(enabled: bool, restore_prefs: Option<(&AllyControllerPrefs, bool)>) -> bool {
++        let _gate = HID_GATE.lock().unwrap_or_else(|e| e.into_inner());
++        READY.store(false, Ordering::Release);
++        if !enabled {
++            let Some(handle) = open_config() else {
++                // Chip missing completely: if gamepad is already absent, nothing to turn off.
++                return gamepad_present() == Some(false);
++            };
++            ensure_ready(&handle);
++            let wrote = set_feature(&handle, &switch_report(false));
++            drop(handle);
++            // Wait up to 2.5 s for Windows to drop the built-in gamepad interface.
++            // On ROG Xbox Ally X, HidD_SetFeature can return Win32 error 31 even when the switch succeeded.
++            let deadline = Instant::now() + Duration::from_millis(2500);
++            while Instant::now() < deadline {
++                if gamepad_present() == Some(false) {
++                    crate::log::info("handheld: embedded controller disabled");
++                    return true;
++                }
++                std::thread::sleep(Duration::from_millis(100));
++            }
++            if wrote {
++                crate::log::info("handheld: embedded controller disable accepted by chip");
++                return true;
++            }
++            crate::log::warn("handheld: embedded controller did not disable");
++            return false;
++        }
++
++        // Turning ON: retry opening a fresh config handle for up to 10 seconds while USB settles.
++        let switch_deadline = Instant::now() + Duration::from_secs(10);
++        let mut switched = false;
++        while Instant::now() < switch_deadline {
++            if let Some(handle) = open_config() {
++                ensure_ready(&handle);
++                if set_feature(&handle, &switch_report(true)) {
++                    switched = true;
++                    break;
++                }
++            }
++            // Give the USB hub 300 ms to settle between tries (checking gamepad arrival halfway).
++            for _ in 0..3 {
++                if gamepad_present() == Some(true) {
++                    switched = true;
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(100));
++            }
++            if switched { break; }
++        }
++        if !switched {
++            crate::log::warn("handheld: embedded controller did not accept re-enable");
++            return false;
++        }
++
++        // Wait up to 4 seconds for Windows to re-enumerate the built-in gamepad interface.
++        let enum_deadline = Instant::now() + Duration::from_secs(4);
++        while Instant::now() < enum_deadline {
++            if gamepad_present() == Some(true) { break; }
++            std::thread::sleep(Duration::from_millis(100));
++        }
++        // Let the MCU finish booting its input pipeline before restoring Gamepad mode & feel.
++        std::thread::sleep(Duration::from_millis(350));
++
++        // Force clean Gamepad mode (0x01) + restore only user-configured feel/back-button settings
++        // so controls NEVER come back stuck in Desktop/Mouse mode and OEM button combos stay intact.
++        if let Some(handle) = open_config() {
++            ensure_ready(&handle);
++            let _ = set_feature(&handle, &gamepad_mode_report());
++            if let Some((prefs, has_trigger_motors)) = restore_prefs {
++                if prefs.back_left != "default" || prefs.back_right != "default" {
++                    let _ = set_feature(&handle, &back_button_report(&prefs.back_left, &prefs.back_right));
++                }
++                if prefs.stick_deadzone > 0 {
++                    let _ = set_feature(&handle, &deadzone_report(prefs.stick_deadzone));
++                }
++                if prefs.trigger_range < 100 {
++                    let _ = set_feature(&handle, &trigger_range_report(prefs.trigger_range));
++                }
++                if prefs.vibration < 100 || (has_trigger_motors && prefs.trigger_vibration < 100) {
++                    for rep in vibration_reports(prefs.vibration, has_trigger_motors.then_some(prefs.trigger_vibration)) {
++                        let _ = set_feature(&handle, &rep);
++                    }
++                }
++            }
++        }
++        crate::log::info("handheld: embedded controller re-enabled and restored to Gamepad mode");
++        true
++    }
++}
++
++/// Physical dock / external display topology control (pure Win32 DisplayConfig API, zero elevation,
++/// ignores virtual streaming displays like Apollo/Sunshine).
++pub(crate) mod dock {
++    use std::collections::HashSet;
++    use std::ptr::{null, null_mut};
++    use windows_sys::Win32::Devices::Display::{
++        GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
++        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, QDC_ALL_PATHS, QDC_DATABASE_CURRENT,
++        SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL,
++    };
++    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
++
++    // Built-in panel output technologies: INTERNAL (0x80000000), DISPLAYPORT_EMBEDDED (11), UDI_EMBEDDED (13).
++    const TECH_INTERNAL: u32 = 0x8000_0000;
++    const TECH_DP_EMBEDDED: u32 = 11;
++    const TECH_UDI_EMBEDDED: u32 = 13;
++    // Virtual / indirect display technologies (Apollo/Sunshine/Parsec) — never trigger dock mode.
++    const TECH_INDIRECT_WIRED: u32 = 16;
++    const TECH_INDIRECT_VIRTUAL: u32 = 17;
++    const TECH_OTHER: u32 = 0xFFFF_FFFF;
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    pub(crate) struct DisplayInfo {
++        pub(crate) builtin: u32,
++        pub(crate) external: u32,
++        pub(crate) topology: u32,
++    }
++
++    pub(crate) fn topology_id(code: u32) -> &'static str {
++        if code == SDC_TOPOLOGY_EXTERNAL { "external" }
++        else if code == SDC_TOPOLOGY_EXTEND { "extend" }
++        else if code == SDC_TOPOLOGY_CLONE { "clone" }
++        else { "internal" }
++    }
++
++    pub(crate) fn topology_code(id: &str) -> Option<u32> {
++        match id {
++            "external" => Some(SDC_TOPOLOGY_EXTERNAL),
++            "internal" => Some(SDC_TOPOLOGY_INTERNAL),
++            "extend" => Some(SDC_TOPOLOGY_EXTEND),
++            "clone" => Some(SDC_TOPOLOGY_CLONE),
++            _ => None,
++        }
++    }
++
++    fn current_topology() -> u32 {
++        for _ in 0..3 {
++            let (mut paths, mut modes) = (0u32, 0u32);
++            if unsafe { GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut paths, &mut modes) } != ERROR_SUCCESS {
++                return SDC_TOPOLOGY_INTERNAL;
++            }
++            let mut path_buf = vec![DISPLAYCONFIG_PATH_INFO::default(); paths.max(1) as usize];
++            let mut mode_buf = vec![DISPLAYCONFIG_MODE_INFO::default(); modes.max(1) as usize];
++            let mut topo = 0i32;
++            let err = unsafe {
++                QueryDisplayConfig(
++                    QDC_DATABASE_CURRENT,
++                    &mut paths,
++                    path_buf.as_mut_ptr(),
++                    &mut modes,
++                    mode_buf.as_mut_ptr(),
++                    &mut topo,
++                )
++            };
++            if err == ERROR_INSUFFICIENT_BUFFER { continue; }
++            if err == ERROR_SUCCESS { return topo as u32; }
++            return SDC_TOPOLOGY_INTERNAL;
++        }
++        SDC_TOPOLOGY_INTERNAL
++    }
++
++    /// Queries physically connected built-in and external displays (HDMI/DP/USB-C/DVI/VGA/Miracast)
++    /// and the active Windows Win+P topology. Ignores virtual displays.
++    pub(crate) fn query_displays() -> Option<DisplayInfo> {
++        for _ in 0..3 {
++            let (mut paths, mut modes) = (0u32, 0u32);
++            let res = unsafe { GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut paths, &mut modes) };
++            if res != ERROR_SUCCESS { return None; }
++            let mut path_buf = vec![DISPLAYCONFIG_PATH_INFO::default(); paths.max(1) as usize];
++            let mut mode_buf = vec![DISPLAYCONFIG_MODE_INFO::default(); modes.max(1) as usize];
++            let err = unsafe {
++                QueryDisplayConfig(
++                    QDC_ALL_PATHS,
++                    &mut paths,
++                    path_buf.as_mut_ptr(),
++                    &mut modes,
++                    mode_buf.as_mut_ptr(),
++                    null_mut(),
++                )
++            };
++            if err == ERROR_INSUFFICIENT_BUFFER { continue; }
++            if err != ERROR_SUCCESS { return None; }
++            let mut seen = HashSet::new();
++            let (mut builtin, mut external) = (0u32, 0u32);
++            for path in path_buf.iter().take(paths as usize) {
++                let t = path.targetInfo;
++                if t.targetAvailable == 0 { continue; }
++                let key = (t.adapterId.LowPart, t.adapterId.HighPart, t.id);
++                if !seen.insert(key) { continue; }
++                let tech = t.outputTechnology as u32;
++                if matches!(tech, TECH_INTERNAL | TECH_DP_EMBEDDED | TECH_UDI_EMBEDDED) {
++                    builtin += 1;
++                } else if !matches!(tech, TECH_INDIRECT_WIRED | TECH_INDIRECT_VIRTUAL | TECH_OTHER) {
++                    external += 1;
++                }
++            }
++            return Some(DisplayInfo { builtin, external, topology: current_topology() });
++        }
++        None
++    }
++
++    /// Switches Windows display topology (Win+P equivalent): external-only (TV), internal-only, extend, or clone.
++    pub(crate) fn set_topology(topology: u32) -> bool {
++        if !matches!(topology, SDC_TOPOLOGY_INTERNAL | SDC_TOPOLOGY_CLONE | SDC_TOPOLOGY_EXTEND | SDC_TOPOLOGY_EXTERNAL) {
++            return false;
++        }
++        unsafe { SetDisplayConfig(0, null(), 0, null_mut(), topology | SDC_APPLY) == ERROR_SUCCESS as i32 }
 +    }
 +}
 +
@@ -2408,7 +3425,7 @@ index 6430a71..3fa8967 100644
  /// Method, length of what follows, device id, value.
  fn frame(method: u32, id: u32, value: u32) -> [u8; 16] {
      let mut bytes = [0; 16];
-@@ -74,30 +1188,77 @@ fn write(device: &OwnedHandle, rails: [u32; 3]) -> Option<()> {
+@@ -74,30 +1666,86 @@ fn write(device: &OwnedHandle, rails: [u32; 3]) -> Option<()> {
      None
  }
  
@@ -2427,11 +3444,16 @@ index 6430a71..3fa8967 100644
 +}
 +
 +/// Lightweight 5-second enforcement write (matching Scarlett's `AllyPower.Enforce`):
-+/// re-writes the three ATKACPI wattage rails without re-switching the power plan so
-+/// `ArmouryCrateSEService` cannot silently drift the TDP back.
-+pub(crate) fn enforce_watts(limits: Limits, boost: [u32; 2], watts: u32) -> bool {
++/// re-writes the three ATKACPI wattage rails when Armoury Crate is still active so
++/// `ArmouryCrateSEService` cannot silently drift the TDP back. Preserves OEM boost rails for modes.
++pub(crate) fn enforce_watts(limits: Limits, boost: [u32; 2], watts: u32, mode_rails: Option<[u32; 3]>) -> bool {
 +    let clamped = watts.clamp(limits.min, limits.top());
-+    with_device(|device| write_with_floor(device, clamped, boost).is_some()).unwrap_or(false)
++    with_device(|device| {
++        mode_rails
++            .and_then(|r| write(device, r))
++            .or_else(|| write_with_floor(device, clamped, boost))
++            .is_some()
++    }).unwrap_or(false)
 +}
 +
 +pub(crate) fn perform(limits: Limits, boost: [u32; 2], spec: AllySpec, order: Order) -> Option<Reading> {
@@ -2460,10 +3482,14 @@ index 6430a71..3fa8967 100644
 -                set(&device, PROFILE, if mode == 0 { 2 } else { 0 })?;
 -                std::thread::sleep(Duration::from_millis(200));
 +            let switched_plan = switch_armoury_plan(mode, plugged, paused);
++            let target_rails = spec.mode_rails(mode, plugged);
 +            let target = spec.watts_for_mode(mode, plugged);
 +            let (acpi_ok, watts_ok) = with_device(|device| {
 +                let acpi = set(device, PROFILE, mode).is_some();
-+                let watts = write_with_floor(device, target, boost).is_some();
++                let watts = target_rails
++                    .and_then(|r| write(device, r))
++                    .or_else(|| write_with_floor(device, target, boost))
++                    .is_some();
 +                (acpi, watts)
 +            })?;
 +            if !switched_plan && !acpi_ok && !watts_ok { return None; }
@@ -2881,7 +3907,7 @@ index 7d482d8..8c8d272 100644
      fn ubisoft_sync_hides_only_known_progress_titles() {
          for title in ["Ubisoft Connect", "UPLAY", "Ubisoft Connect PC",
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index c1d138a..e55419c 100644
+index c1d138a..bd30ce7 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
 @@ -452,7 +452,7 @@ fn snapshot_inner(state: &AppState, include_covers: bool) -> Vec<Game> {
@@ -2967,7 +3993,7 @@ index c1d138a..e55419c 100644
      remove_library_entry_and_snapshot(app, id, "app:").await
  }
  
-@@ -4681,9 +4723,25 @@ pub fn run() {
+@@ -4681,9 +4723,27 @@ pub fn run() {
              power_settings::power_settings_set_plan,
              power_settings::power_settings_set_boost,
              power_settings::power_settings_set_profile,
@@ -2990,6 +4016,8 @@ index c1d138a..e55419c 100644
 +            handheld::handheld_set_embedded_controller,
 +            handheld::handheld_set_trigger_range,
 +            handheld::handheld_set_gpu_feature,
++            handheld::handheld_set_dock_prefs,
++            handheld::handheld_set_display_topology,
              amd_controls::amd_controls_status,
              amd_controls::amd_controls_set,
              nvidia_controls::nvidia_controls_status,
@@ -4781,6 +5809,30 @@ index bbef421..4b8340a 100644
      case "apps": return <AppsPreview leave={leave} />;
    }
  }
+diff --git a/src/components/DisplayModePanel.tsx b/src/components/DisplayModePanel.tsx
+index 8139c15..d7489eb 100644
+--- a/src/components/DisplayModePanel.tsx
++++ b/src/components/DisplayModePanel.tsx
+@@ -59,9 +59,11 @@ export function useDisplayControls(active: boolean) {
+     };
+     refresh();
+     window.addEventListener("focus", refresh);
++    window.addEventListener("aster-display-modes-changed", refresh);
+     return () => {
+       ++epoch.current;
+       window.removeEventListener("focus", refresh);
++      window.removeEventListener("aster-display-modes-changed", refresh);
+       const preview = owned.current;
+       owned.current = undefined;
+       if (preview && !writing.current) void finishDisplayMode(false, preview.display).catch(() => {});
+@@ -86,6 +88,7 @@ export function useDisplayControls(active: boolean) {
+         setConfirmation(preview);
+       }
+       adopt(next);
++      window.dispatchEvent(new CustomEvent("aster-display-modes-changed"));
+     } catch (error) {
+       if (epoch.current !== current) return;
+       toast(errorText(error), "warn");
 diff --git a/src/components/GameQuickMenu.tsx b/src/components/GameQuickMenu.tsx
 index dbb566e..6371722 100644
 --- a/src/components/GameQuickMenu.tsx
@@ -4796,10 +5848,10 @@ index dbb566e..6371722 100644
    const properties: Item[] = [
 diff --git a/src/components/HandheldWidget.tsx b/src/components/HandheldWidget.tsx
 new file mode 100644
-index 0000000..c5ae429
+index 0000000..9fc8052
 --- /dev/null
 +++ b/src/components/HandheldWidget.tsx
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,269 @@
 +// Aster, © 2026 LoZazaMastro. GPL-3.0-or-later with the terms in NOTICE.md: keep this line.
 +import { useEffect, useRef, useState } from "react";
 +import { isTauri } from "../api";
@@ -4810,6 +5862,7 @@ index 0000000..c5ae429
 +import {
 +  allyModeLabel,
 +  handheldReadings,
++  reenableEmbeddedController,
 +  useHandheldControls,
 +  useHandheldSnapshot,
 +  type HandheldGroup,
@@ -4819,9 +5872,40 @@ index 0000000..c5ae429
 +import { DisplayModeConfirmation, useDisplayControls } from "./DisplayModePanel";
 +import { useHints, type Hint } from "./Hints";
 +import { adjustLevel, Tile, useQuickChoice, type Control } from "./QuickSettingsControls";
-+import { SystemMonitor } from "./SystemMonitor";
++import { settingHelpText } from "./SettingsContext";
 +import "./opensense-widget.css";
 +import "./handheld-widget.css";
++
++const HANDHELD_HELP: Record<string, string> = {
++  "power-boost": "Choose when the processor can boost above its base frequency. Turning CPU boost off reduces heat and extends battery life in GPU-bound games.",
++  "handheld:mode": "Switch between ASUS Silent, Performance, and Turbo profiles using your model’s native wattage and boost curves.",
++  "handheld:power": "Set a custom sustained APU wattage limit, or leave on Automatic to follow the active operating mode.",
++  "handheld:armoury": "Pause Armoury Crate SE’s background power services while Aster is open for instant, conflict-free mode and TDP control. Armoury Crate automatically resumes whenever Aster closes.",
++  "handheld:vrr": "Synchronize the display refresh rate with the game’s frame rate using AMD FreeSync to eliminate tearing and smooth frame-rate dips.",
++  "handheld:fps": "Cap rendered frames per second via AMD Frame Rate Target Control to stabilize frame pacing and lower power draw.",
++  "handheld:fsr4": "Enable driver-level AMD FidelityFX Super Resolution 4 upscaling in supported DirectX 12 games.",
++  "handheld:rsr": "Upscale games rendered below native resolution to fill the display in full-screen mode.",
++  "handheld:afmf": "Generate intermediate frames at the driver level for smoother motion in supported DirectX 11 and 12 games.",
++  "handheld:ris": "Restore crisp edge and texture detail with minimal performance impact.",
++  "handheld:vram": "Allocate dedicated video memory for the integrated Radeon GPU, or choose Auto to share system RAM dynamically. Takes effect after restarting.",
++  "handheld:embedded": "Enable or disable the built-in ROG Ally gamepad so external controllers take Player 1. Re-enabling automatically restores Gamepad mode and your controller settings.",
++  "handheld:vibration": "Adjust the strength of the left and right grip rumble motors on the built-in controller.",
++  "handheld:trigger-vibration": "Adjust the strength of the dedicated impulse haptic motors inside the left and right triggers.",
++  "handheld:deadzone": "Set the inner deadzone on both thumbsticks to filter out unintended stick drift.",
++  "handheld:trigger-range": "Shorten how far the left and right triggers travel before reaching 100% input.",
++  "handheld:back-left": "Remap the left rear paddle (M2) in hardware to a gamepad button, keep its default paddle function, or disable it.",
++  "handheld:back-right": "Remap the right rear paddle (M1) in hardware to a gamepad button, keep its default paddle function, or disable it.",
++  "handheld:rgb-effect": "Choose the lighting animation for the RGB rings around both thumbsticks.",
++  "handheld:rgb-color": "Pick the color for the thumbstick RGB lighting rings.",
++  "handheld:rgb-brightness": "Adjust the brightness level of the thumbstick RGB lighting rings.",
++  "handheld:charge": "Stop charging early at 60% or 80% to preserve long-term battery health when mostly used plugged in.",
++  "handheld:display-topology": "Switch between TV / external display only, built-in handheld screen only, extended desktop, or duplicate screens while docked.",
++  "handheld:dock-display": "Automatically turn off the built-in screen and switch cleanly to your TV or monitor when docked, then switch back automatically when undocked.",
++  "handheld:dock-turbo": "Automatically boost to Turbo mode when docked to a TV or monitor, and restore your previous handheld operating mode when undocked.",
++  "handheld:dock-controller": "Automatically pause the built-in gamepad while docked with a wireless or USB controller connected so your couch controller takes Player 1.",
++  "handheld:gamebar": "Open the Windows Xbox Game Bar overlay over the current screen or game.",
++  "handheld:app": "Launch the device manufacturer’s companion utility.",
++};
 +
 +function Readings({ readings }: { readings: readonly { id: string; label: string; value: string; detail?: string }[] }) {
 +  if (!readings.length) return null;
@@ -4836,6 +5920,9 @@ index 0000000..c5ae429
 +export function HandheldPreview() {
 +  const { status, busy } = useHandheldSnapshot(true);
 +  const ally = status?.ally;
++  const ctrlOff = !!(ally?.controller?.present && !ally.controller.embeddedEnabled);
++  const docked = !!ally?.dock?.docked;
++  const extCtrl = (ally?.dock?.externalControllers ?? 0) > 0;
 +  const readings = handheldReadings(status, true);
 +  if (!status) {
 +    return <div className="cc-widget-state"><p>Reading device status…</p></div>;
@@ -4843,10 +5930,14 @@ index 0000000..c5ae429
 +  const modeName = ally ? allyModeLabel(ally.mode) : status.power?.watts ? `${status.power.watts} W` : t("Automatic");
 +  const powerOwner = busy
 +    ? busy
-+    : ally?.armouryInstalled
-+      ? (ally.armouryPaused ? "Aster control" : "Armoury Crate")
-+      : (ally?.model ?? "Handheld");
-+  const dotClass = busy ? "is-busy" : ally?.armouryPaused ? "is-active" : "";
++    : ctrlOff && !extCtrl
++      ? "Built-in controller off"
++      : docked
++        ? (ally?.armouryPaused ? "Docked · Aster control" : "Docked · TV")
++        : ally?.armouryInstalled
++          ? (ally.armouryPaused ? "Aster control" : "Armoury Crate")
++          : (ally?.model ?? "Handheld");
++  const dotClass = busy ? "is-busy" : (ctrlOff && !extCtrl) ? "is-warn" : (docked || ally?.armouryPaused) ? "is-active" : "";
 +  return <div className="cc-handheld-preview">
 +    <Readings readings={readings} />
 +    <p className="cc-handheld-status">
@@ -4859,23 +5950,23 @@ index 0000000..c5ae429
 +  </div>;
 +}
 +
-+/** Full Control Center page dedicated to ROG Ally / Handheld power, display, and device controls. */
++/** Full Control Center page dedicated to ROG Ally / Handheld power, display, controller, and device controls. */
 +export function HandheldWidget({ back, leave, openApp, priority }: {
 +  back: () => void;
 +  leave: (action: () => void) => void;
 +  openApp: (app: Game) => void;
 +  priority: number;
 +}) {
-+  const [subpage, setSubpage] = useState<"system" | null>(null);
 +  const [group, setGroup] = useState<HandheldGroup>("power");
 +  const [focus, setFocus] = useState("");
++  const [under, setUnder] = useState("");
 +  const [edit, setEdit] = useState<string | null>(null);
 +  const board = useRef<HTMLDivElement>(null);
 +  const host = useRef<HTMLElement>(null);
-+  const { status, busy } = useHandheldSnapshot(!subpage);
-+  const handheld = useHandheldControls(!subpage, openApp, leave, () => setSubpage("system"));
-+  const power = usePowerControls(isTauri && !subpage, host);
-+  const display = useDisplayControls(isTauri && !subpage);
++  const { status, busy } = useHandheldSnapshot(true);
++  const handheld = useHandheldControls(true, openApp, leave);
++  const power = usePowerControls(isTauri, host);
++  const display = useDisplayControls(isTauri);
 +  const cpuBoost = power.filter((c) => c.id === "power-boost");
 +  const displayTiles: Control[] = [
 +    ...(display.resolution ? [{
@@ -4889,9 +5980,14 @@ index 0000000..c5ae429
 +  ];
 +
 +  const ally = status?.ally;
++  const ctrlOff = !!(ally?.controller?.present && !ally.controller.embeddedEnabled);
++  const docked = !!ally?.dock?.docked;
++  const extCtrl = (ally?.dock?.externalControllers ?? 0) > 0;
 +  const title = ally?.model || "Handheld";
 +  const readings = handheldReadings(status, false);
 +
++  const displayTop = handheld.filter((c) => c.id === "handheld:display-topology");
++  const displayRest = handheld.filter((c) => c.group === "display" && c.id !== "handheld:display-topology");
 +  const grouped: Record<HandheldGroup, Control[]> = {
 +    power: [
 +      ...handheld.filter((c) => c.group === "power").slice(0, 2),
@@ -4899,8 +5995,9 @@ index 0000000..c5ae429
 +      ...handheld.filter((c) => c.group === "power").slice(2),
 +    ],
 +    display: [
++      ...displayTop,
 +      ...displayTiles,
-+      ...handheld.filter((c) => c.group === "display"),
++      ...displayRest,
 +    ],
 +    controller: handheld.filter((c) => c.group === "controller"),
 +    device: handheld.filter((c) => c.group === "device"),
@@ -4916,7 +6013,7 @@ index 0000000..c5ae429
 +  const shown = groups.some(({ id }) => id === group) ? group : groups[0]?.id ?? "power";
 +  const controls = grouped[shown];
 +
-+  const choices = useQuickChoice(controls, board, priority, !subpage);
++  const choices = useQuickChoice(controls, board, priority, true);
 +  const columns = useGridColumns(board, shown);
 +  const index = Math.max(0, controls.findIndex(({ id }) => id === focus));
 +  const selected = controls[index];
@@ -4924,7 +6021,7 @@ index 0000000..c5ae429
 +
 +  useEffect(() => { if (edit && !controls.some(({ id }) => id === edit)) setEdit(null); }, [edit, controls]);
 +
-+  const choose = (id: HandheldGroup) => { setGroup(id); setFocus(""); setEdit(null); };
++  const choose = (id: HandheldGroup) => { setGroup(id); setFocus(""); setUnder(""); setEdit(null); };
 +  const activate = (control: Control) => {
 +    if (control.kind === "level") setEdit(edit === control.id ? null : control.id);
 +    else if (control.kind === "choice") return choices.open(control);
@@ -4950,20 +6047,22 @@ index 0000000..c5ae429
 +    const tile = board.current?.querySelector<HTMLButtonElement>(`[data-quick-option="${CSS.escape(next.id)}"]`);
 +    tile?.focus({ preventScroll: true });
 +    tile?.scrollIntoView({ block: "nearest", inline: "nearest" });
-+  }, priority, !subpage);
++  }, priority, true);
 +
 +  const hints: Hint[] = editing
 +    ? [["dpad", "Adjust", true], ["b", "Done"], ["home", "Close"]]
 +    : [["a", selected?.kind === "level" ? "Edit" : "Select"], ["b", "Back"], ["home", "Close"]];
 +  if (!editing && groups.length > 1) hints.unshift([["lb", "rb"], "Categories"]);
-+  useHints(hints, priority, !subpage);
++  useHints(hints, priority, true);
 +
-+  if (subpage === "system") {
-+    return <div className="cc-quick-screen"><SystemMonitor back={() => setSubpage(null)} priority={priority} /></div>;
-+  }
++  const describedId = controls.some(({ id }) => id === under) ? under : selected?.id ?? "";
++  const helpKey = describedId === "refresh" ? "refresh-rate"
++    : describedId.startsWith("handheld:app:") ? "handheld:app"
++    : describedId;
++  const description = helpKey ? (HANDHELD_HELP[helpKey] ?? settingHelpText(helpKey)) : "";
 +
-+  const bannerTone = busy ? "is-busy" : ally?.armouryPaused ? "is-active" : "";
-+  const bannerDot = busy ? "is-busy" : ally?.armouryPaused ? "is-active" : "";
++  const bannerTone = busy ? "is-busy" : (ctrlOff && !extCtrl) ? "is-warn" : (docked || ally?.armouryPaused) ? "is-active" : "";
++  const bannerDot = busy ? "is-busy" : (ctrlOff && !extCtrl) ? "is-warn" : (docked || ally?.armouryPaused) ? "is-active" : "";
 +
 +  return <div className="cc-quick-screen">
 +    <section className="cc-quick-settings" aria-label={title} ref={host}>
@@ -4971,20 +6070,41 @@ index 0000000..c5ae429
 +        <h2>{title}</h2>
 +        <Readings readings={readings} />
 +      </div>
-+      {(busy || ally?.armouryInstalled) && (
++      {(busy || ctrlOff || docked || ally?.armouryInstalled) && (
 +        <div className={`cc-handheld-banner ${bannerTone}`} role="status">
 +          <i className={`cc-handheld-dot ${bannerDot}`} aria-hidden="true" />
 +          {busy ? (
 +            <span><strong>{busy}</strong></span>
++          ) : ctrlOff && !extCtrl ? (
++            <>
++              <span><strong>Built-in controller is disabled</strong> — Tap to re-enable (also restores automatically on exit).</span>
++              <button type="button" className="cc-handheld-recover" onClick={() => void reenableEmbeddedController()}>
++                Re-enable controller
++              </button>
++            </>
++          ) : docked && ctrlOff && extCtrl ? (
++            <>
++              <span><strong>Docked · External controller active</strong> — Built-in gamepad paused for Player 1 and restores on undock.</span>
++              <button type="button" className="cc-handheld-recover" onClick={() => void reenableEmbeddedController()}>
++                Re-enable built-in
++              </button>
++            </>
++          ) : docked ? (
++            <span><strong>Docked to external display</strong> — {ally?.armouryPaused ? "Aster power control active · Armoury Crate resumes on exit." : "TV mode ready."}</span>
 +          ) : ally?.armouryPaused ? (
-+            <span><strong>Aster power control active</strong> — Armoury Crate automatically resumes when Aster closes.</span>
++            <span><strong>Aster power control active</strong> — Armoury Crate SE automatically resumes when Aster closes.</span>
 +          ) : (
-+            <span><strong>Armoury Crate active</strong> — Enable Aster power control below for exclusive mode &amp; TDP control (auto-restores on exit).</span>
++            <span><strong>Armoury Crate SE active</strong> — Turn on Aster power control below for exclusive mode &amp; TDP control.</span>
 +          )}
 +        </div>
 +      )}
 +      {groups.length > 1 && <FilterRibbon items={groups} value={shown} label={title} onSelect={choose} buttons={["lb", "rb"]} showAll />}
-+      <div className="cc-quick-settings-grid" ref={board} data-quick-group="handheld">
++      <div className="cc-quick-settings-grid" ref={board} data-quick-group="handheld"
++        onPointerLeave={() => setUnder("")}
++        onPointerOver={({ target }) => {
++          const tile = (target as Element).closest<HTMLElement>("[data-quick-option]");
++          setUnder(tile?.dataset.quickOption ?? "");
++        }}>
 +        {controls.map((control, position) => <Tile
 +          key={control.id}
 +          control={control}
@@ -4996,14 +6116,24 @@ index 0000000..c5ae429
 +          choices={choices}
 +        />)}
 +      </div>
++      <p className="cc-quick-pin-status" role="status">{description}</p>
 +    </section>
-+    <DisplayModeConfirmation controls={display} />
++    <DisplayModeConfirmation controls={display} priority={priority + 2} page={host.current?.ownerDocument} />
 +  </div>;
 +}
 diff --git a/src/components/QuickSettingsControls.tsx b/src/components/QuickSettingsControls.tsx
-index bdea81c..1438d94 100644
+index bdea81c..ce3b3d6 100644
 --- a/src/components/QuickSettingsControls.tsx
 +++ b/src/components/QuickSettingsControls.tsx
+@@ -24,7 +24,7 @@ import { FilterRibbon } from "./FilterRibbon";
+ import { useHints, type Hint } from "./Hints";
+ import { SpeakerTestPanel } from "./SpeakerTestPanel";
+ import { isPowerControl, usePowerControls } from "../usePowerControls";
+-import { isHandheldControl, useHandheldControls } from "../useHandheldControls";
++import { isHandheldControl, useHandheldControls, useHandheldIsAlly } from "../useHandheldControls";
+ import { ScrollingText } from "./ScrollingText";
+ import { settingHelpText } from "./SettingsContext";
+ import { SettingsShortcutIcon } from "./SettingsShortcutIcon";
 @@ -34,7 +34,7 @@ import { VolumeSlider } from "./VolumeSlider";
  import "./quick-settings-board.css";
  
@@ -5013,7 +6143,25 @@ index bdea81c..1438d94 100644
  type Level = Base & { kind: "level"; value: number; scale?: RadeonScale; set: (value: number) => void; adjust: (direction: -1 | 1) => void };
  type Toggle = Base & { kind: "toggle"; checked: boolean; run: () => void };
  type Action = Base & { kind: "action"; run: () => void };
-@@ -109,12 +109,11 @@ function deviceLevel(channel: Channel, label: string, icon: string, value: numbe
+@@ -56,6 +56,7 @@ declare module "../types" {
+ 
+ const MAX_PINS = 6;
+ const DEFAULT_PINS = ["volume", "microphone", "brightness", "speakers", "system", "power"];
++const ALLY_DEFAULT_PINS = ["volume", "microphone", "brightness", "speakers", "system", "sounds"];
+ const retiredPins = new Set(["theme", "accent", "hero", "trailer", "ambient", "compact", "date", "clock", "amd"]);
+ // Andrea, 27 Dec: Lossless Scaling is a widget of its own, never a second copy here.
+ const isRetired = (id: string) => retiredPins.has(id) || id.startsWith("lossless:");
+@@ -71,7 +72,8 @@ function updatePins(pins: string[]) {
+ 
+ function usePins() {
+   const stored = useStore((state) => state.settings?.aster?.quickPins);
+-  return stored ? [...new Set(stored.map((id) => id === "mute" ? "microphone" : id).filter((id) => !isRetired(id)))] : DEFAULT_PINS;
++  const isAlly = useHandheldIsAlly();
++  return stored ? [...new Set(stored.map((id) => id === "mute" ? "microphone" : id).filter((id) => !isRetired(id)))] : (isAlly ? ALLY_DEFAULT_PINS : DEFAULT_PINS);
+ }
+ 
+ function visiblePins(ids: string[], options: Control[]) {
+@@ -109,16 +111,20 @@ function deviceLevel(channel: Channel, label: string, icon: string, value: numbe
  }
  
  function useOptions({ quick, audio, selectAudio, selectSpatialAudio, setLevel }: QuickDevice, openPage: (page: QuickPage) => void,
@@ -5022,20 +6170,51 @@ index bdea81c..1438d94 100644
    const settings = useStore((state) => state.settings);
    const prefs = settings?.aster;
    const savedPins = usePins();
++  const isAlly = useHandheldIsAlly();
    const power = usePowerControls(isTauri && (details || savedPins.some(isPowerControl)), host);
 -  const handheld = useHandheldControls(details || savedPins.some(isHandheldControl), openApp);
    const radeon = useRadeonControls(details || savedPins.some((id) => id.startsWith("amd:")));
    const nvidia = useNvidiaControls(details || savedPins.some((id) => id.startsWith("nvidia:")));
    const hdr = display.hdr;
-@@ -152,7 +151,6 @@ function useOptions({ quick, audio, selectAudio, selectSpatialAudio, setLevel }:
+   const spatial = audio?.spatial;
++  // On ROG Ally devices, Operating mode, TDP, CPU boost, Resolution, Refresh rate, RSR, AFMF,
++  // and Image Sharpening live in the dedicated Handheld widget to avoid duplicate or conflicting controls.
++  const filteredPower = isAlly ? power.filter(({ id }) => id !== "power" && id !== "power-plan" && id !== "power-boost") : power;
++  const filteredRadeon = isAlly ? radeon.filter(({ id }) => id !== "amd:rsr" && id !== "amd:afmf" && id !== "amd:sharpening") : radeon;
+   return {
+     display: [
+       ...deviceLevel("brightness", "Brightness", "displayBrightness", quick?.brightness, setLevel),
+@@ -127,8 +133,10 @@ function useOptions({ quick, audio, selectAudio, selectSpatialAudio, setLevel }:
+         ...displayChoice("display-output", t("Show Aster and games on"), "startupScreen", display.output),
+         ...displayChoice("display-monitor", t("Display"), "startupScreen", display.monitor),
+       ] : []),
+-      ...displayChoice("resolution", t("Display resolution"), "layoutFull", display.resolution),
+-      ...displayChoice("refresh", t("Refresh rate"), "refreshRate", display.refresh),
++      ...(!isAlly ? [
++        ...displayChoice("resolution", t("Display resolution"), "layoutFull", display.resolution),
++        ...displayChoice("refresh", t("Refresh rate"), "refreshRate", display.refresh),
++      ] : []),
+       ...(hdr ? [{ id: "hdr", label: "HDR", icon: "hdr", kind: "toggle" as const,
+         checked: hdr.enabled, run: () => hdr.set(!hdr.enabled) }] : []),
+     ],
+@@ -151,14 +159,13 @@ function useOptions({ quick, audio, selectAudio, selectSpatialAudio, setLevel }:
+       { id: "speakers", label: t("Test speakers"), icon: "audioWave", kind: "action", run: () => openPage("speakers") },
      ],
      performance: [
-       ...power,
+-      ...power,
 -      ...handheld,
++      ...filteredPower,
        { id: "system", label: t("System monitor"), icon: "activity", kind: "action", run: () => openPage("system") },
      ],
      nvidia: nvidia.map((control) => control.toggle
-@@ -180,9 +178,10 @@ const LISTENING = { hidden: false, defaultView: null, addEventListener() {}, rem
+       ? { ...control, icon: "video", kind: "toggle", checked: control.value === "1", run: () => control.select(control.value === "1" ? "0" : "1") }
+       : { ...control, icon: "video", kind: "choice", detail: control.options.find(option => option.id === control.value)?.label }),
+-    amd: radeon.map((control) => control.kind === "toggle"
++    amd: filteredRadeon.map((control) => control.kind === "toggle"
+       ? { ...control, icon: "video", checked: control.value, run: () => control.set(!control.value) }
+       : { ...control, icon: "video", kind: "level" }),
+   };
+@@ -180,9 +187,10 @@ const LISTENING = { hidden: false, defaultView: null, addEventListener() {}, rem
  export function useEveryControl() {
    const display = useDisplayControls(isTauri);
    const device = useDeviceControls(isTauri, true, LISTENING);
@@ -5048,7 +6227,7 @@ index bdea81c..1438d94 100644
  }
  
  /** Says it in a word: a pin alone in a corner had to be guessed. */
-@@ -388,7 +387,7 @@ function PrimePins() {
+@@ -388,7 +396,7 @@ function PrimePins() {
    const saved = usePins();
    const display = useDisplayControls(saved.some(id => displayPins.has(id)));
    const device = useDeviceControls(true, saved.some(id => ["audio-output", "audio-input", "microphone", "spatial-audio"].includes(id)));
@@ -5057,7 +6236,7 @@ index bdea81c..1438d94 100644
    usePinFaces(saved, options);
    return null;
  }
-@@ -410,13 +409,13 @@ export function QuickSettingsPrimer({ open }: { open: boolean }) {
+@@ -410,13 +418,13 @@ export function QuickSettingsPrimer({ open }: { open: boolean }) {
    return reading && !open ? <PrimePins /> : null;
  }
  
@@ -5074,7 +6253,7 @@ index bdea81c..1438d94 100644
    const [editing, setEditing] = useState<string | null>(null);
    const [draft, setDraft] = useState<string[] | null>(null);
    const [moving, setMoving] = useState<string | null>(null);
-@@ -604,9 +603,9 @@ export function LosslessWidget({ back, priority }: { back: () => void; priority:
+@@ -604,9 +612,9 @@ export function LosslessWidget({ back, priority }: { back: () => void; priority:
    </section></div>;
  }
  
@@ -5086,7 +6265,7 @@ index bdea81c..1438d94 100644
    priority: number;
    device: QuickDevice;
    initialPage?: QuickPage | null;
-@@ -619,7 +618,7 @@ export function QuickSettingsWidget({ back, priority, device, openApp, initialPa
+@@ -619,7 +627,7 @@ export function QuickSettingsWidget({ back, priority, device, openApp, initialPa
    const [status, setStatus] = useState("");
    const pins = usePins();
    const display = useDisplayControls(isTauri && !page);
@@ -5096,10 +6275,10 @@ index bdea81c..1438d94 100644
    const board = useRef<HTMLDivElement>(null);
    const choices = useQuickChoice(options[group], board, priority, !page);
 diff --git a/src/components/SettingsShortcutIcon.tsx b/src/components/SettingsShortcutIcon.tsx
-index cca874d..49fd2db 100644
+index cca874d..f28814f 100644
 --- a/src/components/SettingsShortcutIcon.tsx
 +++ b/src/components/SettingsShortcutIcon.tsx
-@@ -159,7 +159,28 @@ const settingsIcons: Record<string, string> = {
+@@ -159,8 +159,33 @@ const settingsIcons: Record<string, string> = {
    "power-plan": "adjustments-bolt",
    "power-boost": "bolt",
    "power-downloads": "moon-off",
@@ -5126,9 +6305,14 @@ index cca874d..49fd2db 100644
 +  "handheld:armoury": "adjustments-bolt",
 +  "handheld:gamebar": "brand-xbox",
    "handheld:charge": "shield-bolt",
++  "handheld:display-topology": "device-tv",
++  "handheld:dock-display": "device-tv",
++  "handheld:dock-turbo": "bolt",
++  "handheld:dock-controller": "device-gamepad-2",
    "handheld:app:": "device-gamepad-2",
    "windows-update": "download",
-@@ -245,6 +266,7 @@ const settingsIcons: Record<string, string> = {
+   "game-tools": "packages",
+@@ -245,6 +270,7 @@ const settingsIcons: Record<string, string> = {
    "lossless:auto": "player-play",
    "widget-lossless": "maximize",
    "widget-opensense": "propeller",
@@ -5138,10 +6322,10 @@ index cca874d..49fd2db 100644
    "opensense:boost:": "wind",
 diff --git a/src/components/handheld-widget.css b/src/components/handheld-widget.css
 new file mode 100644
-index 0000000..42d9c41
+index 0000000..706e5a4
 --- /dev/null
 +++ b/src/components/handheld-widget.css
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,19 @@
 +/* Dedicated Handheld / ROG Ally Control Center widget and page, styled after OpenSense. */
 +.cc-handheld-preview { display: flex; flex: 1; flex-direction: column; justify-content: space-between; gap: max(6px, .75rem); min-width: 0; min-height: 0; margin-block-start: .45rem; }
 +.cc-handheld-status { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-width: 0; margin: 0; font-size: max(calc(11 * var(--shell-px, 1px)), 1.02rem); line-height: 1.3; }
@@ -5150,16 +6334,22 @@ index 0000000..42d9c41
 +.cc-handheld-dot { flex: none; width: .55rem; height: .55rem; border-radius: 999px; background: var(--ink-2); opacity: .55; }
 +.cc-handheld-dot.is-active { background: #34d399; opacity: 1; box-shadow: 0 0 8px rgba(52, 211, 153, .55); }
 +.cc-handheld-dot.is-busy { background: #fbbf24; opacity: 1; animation: cc-handheld-pulse 1s ease-in-out infinite; }
-+.cc-handheld-banner { display: flex; align-items: center; gap: .65rem; padding: .6rem .95rem; margin: 0 0 .85rem; border-radius: 12px; background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink-2); font-size: max(12px, 1rem); line-height: 1.35; }
++.cc-handheld-dot.is-warn { background: #f87171; opacity: 1; box-shadow: 0 0 8px rgba(248, 113, 113, .6); }
++.cc-handheld-banner { display: flex; align-items: center; gap: .7rem; padding: .65rem 1rem; margin: 0 0 .85rem; border-radius: 12px; background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink-2); font-size: max(12px, 1rem); line-height: 1.35; }
 +.cc-handheld-banner.is-active { background: rgba(52, 211, 153, .12); color: var(--ink); }
 +.cc-handheld-banner.is-busy { background: rgba(251, 191, 36, .14); color: var(--ink); }
-+.cc-handheld-banner > strong { font-weight: 600; color: var(--ink); }
++.cc-handheld-banner.is-warn { background: rgba(248, 113, 113, .16); color: var(--ink); }
++.cc-handheld-banner > span { flex: 1; min-width: 0; }
++.cc-handheld-banner strong { font-weight: 640; color: var(--ink); }
++.cc-handheld-recover { flex: none; padding: .48rem .95rem; border: 1px solid rgba(255, 255, 255, .28); border-radius: 999px; background: rgba(248, 113, 113, .28); color: var(--ink); font: inherit; font-weight: 640; cursor: pointer; touch-action: manipulation; }
++.cc-handheld-recover:is(:hover, :focus-visible) { background: rgba(248, 113, 113, .45); outline: 2px solid var(--cc-highlight); outline-offset: 2px; }
++[data-quick-group="handheld"] .cc-quick-control { touch-action: manipulation; }
 +@keyframes cc-handheld-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .4; transform: scale(.82); } }
 diff --git a/src/handheldControls.test.mjs b/src/handheldControls.test.mjs
-index d382343..00f4bcd 100644
+index d382343..a5d0c86 100644
 --- a/src/handheldControls.test.mjs
 +++ b/src/handheldControls.test.mjs
-@@ -25,7 +25,27 @@ test("a limit past what the device takes now stays on the slider", () => {
+@@ -25,7 +25,29 @@ test("a limit past what the device takes now stays on the slider", () => {
  test("the panel asks for nothing the native side does not have", () => {
    const native = read("../src-tauri/src/handheld.rs");
    const commands = [...source.matchAll(/invoke<[^>]+>\("(\w+)"/g)].map(match => match[1]);
@@ -5172,6 +6362,8 @@ index d382343..00f4bcd 100644
 +    "handheld_set_charge",
 +    "handheld_set_charge_limit",
 +    "handheld_set_deadzone",
++    "handheld_set_display_topology",
++    "handheld_set_dock_prefs",
 +    "handheld_set_embedded_controller",
 +    "handheld_set_fps_limit",
 +    "handheld_set_gpu_feature",
@@ -5188,7 +6380,7 @@ index d382343..00f4bcd 100644
    const registered = read("../src-tauri/src/lib.rs");
    for (const command of commands) {
      assert.ok(native.includes(`async fn ${command}(`), command);
-@@ -33,3 +53,158 @@ test("the panel asks for nothing the native side does not have", () => {
+@@ -33,3 +55,177 @@ test("the panel asks for nothing the native side does not have", () => {
    }
    assert.ok(native.includes('"aster:handheld"') && source.includes('"aster:handheld"'));
  });
@@ -5281,6 +6473,14 @@ index d382343..00f4bcd 100644
 +            backRight: args?.right ?? "b",
 +            embeddedEnabled: args?.enabled ?? true,
 +          },
++          dock: {
++            docked: true,
++            topology: args?.topology ?? "external",
++            externalControllers: 1,
++            autoDisplay: args?.autoDisplay ?? true,
++            autoTurbo: args?.autoTurbo ?? true,
++            autoController: args?.autoController ?? true,
++          },
 +        },
 +        charge: true, power: { watts: 25, min: 7, max: 35 },
 +      } : false;
@@ -5296,7 +6496,6 @@ index d382343..00f4bcd 100644
 +  const fps = tiles.find(tile => tile.id === "handheld:fps");
 +  const charge = tiles.find(tile => tile.id === "handheld:charge");
 +  const vram = tiles.find(tile => tile.id === "handheld:vram");
-+  const sensors = tiles.find(tile => tile.id === "handheld:sensors");
 +  const armouryControl = tiles.find(tile => tile.id === "handheld:armoury");
 +  const rgbEffect = tiles.find(tile => tile.id === "handheld:rgb-effect");
 +  const vibration = tiles.find(tile => tile.id === "handheld:vibration");
@@ -5319,16 +6518,28 @@ index d382343..00f4bcd 100644
 +  assert.equal(charge?.kind, "choice");
 +  assert.equal(charge?.value, "80");
 +  assert.match(charge?.detail, /80%.*60%.*50 min/);
-+  assert.match(sensors?.detail, /CPU 62°C.*GPU 58°C.*3400 RPM/);
 +  assert.equal(armouryControl?.kind, "toggle");
 +  assert.equal(armouryControl?.checked, false);
-+  assert.match(armouryControl?.detail, /auto-restores on exit/i);
++  assert.match(armouryControl?.detail, /Armoury Crate/i);
 +  assert.equal(rgbEffect?.kind, "choice");
 +  assert.equal(rgbEffect?.value, "static");
 +  assert.equal(vibration?.kind, "level");
 +  assert.equal(trigVib?.kind, "level");
 +  assert.equal(backLeft?.value, "a");
++  assert.ok(backLeft?.options?.some(o => o.id === "default"));
 +  assert.equal(embedded?.checked, true);
++  // Embedded controller comes first in Controller tab for instant touch access.
++  const controllerIds = tiles.filter(tile => tile.group === "controller").map(tile => tile.id);
++  assert.equal(controllerIds[0], "handheld:embedded");
++  // Dock controls appear cleanly when docked.
++  const screenOut = tiles.find(tile => tile.id === "handheld:display-topology");
++  const dockDisp = tiles.find(tile => tile.id === "handheld:dock-display");
++  const dockTurbo = tiles.find(tile => tile.id === "handheld:dock-turbo");
++  const dockCtrl = tiles.find(tile => tile.id === "handheld:dock-controller");
++  assert.equal(screenOut?.value, "external");
++  assert.equal(dockDisp?.checked, true);
++  assert.equal(dockTurbo?.checked, true);
++  assert.equal(dockCtrl?.checked, true);
 +  mode.select("2");
 +  vrr.run();
 +  fps.select("40");
@@ -5416,10 +6627,10 @@ index 1a329c9..46edbdc 100644
  }
 -
 diff --git a/src/useHandheldControls.ts b/src/useHandheldControls.ts
-index 6d49228..aad3f57 100644
+index 6d49228..e6ba0ae 100644
 --- a/src/useHandheldControls.ts
 +++ b/src/useHandheldControls.ts
-@@ -8,41 +8,314 @@ import { errorText, t } from "./i18n";
+@@ -8,41 +8,389 @@ import { errorText, t } from "./i18n";
  import { toast, useStore } from "./store";
  import type { Game } from "./types";
  
@@ -5440,6 +6651,14 @@ index 6d49228..aad3f57 100644
 +  backLeft: string;
 +  backRight: string;
 +  embeddedEnabled: boolean;
++};
++type AllyDock = {
++  docked: boolean;
++  topology: string;
++  externalControllers: number;
++  autoDisplay: boolean;
++  autoTurbo: boolean;
++  autoController: boolean;
 +};
 +type Ally = {
 +  model?: string;
@@ -5470,6 +6689,7 @@ index 6d49228..aad3f57 100644
 +  vramMb?: number | null;
 +  vramChoicesMb?: number[];
 +  controller?: AllyController | null;
++  dock?: AllyDock | null;
 +};
 +export type HandheldStatus = { ally?: Ally | null; power: Power | null; charge: boolean | null };
 +type Status = HandheldStatus;
@@ -5515,7 +6735,8 @@ index 6d49228..aad3f57 100644
 +] as const;
 +
 +const BACK_BUTTON_OPTIONS = [
-+  { id: "off", label: "Off" },
++  { id: "default", label: "Default (Paddle)" },
++  { id: "off", label: "Disabled" },
 +  { id: "a", label: "A" },
 +  { id: "b", label: "B" },
 +  { id: "x", label: "X" },
@@ -5524,8 +6745,8 @@ index 6d49228..aad3f57 100644
 +  { id: "rb", label: "RB" },
 +  { id: "lt", label: "LT" },
 +  { id: "rt", label: "RT" },
-+  { id: "ls", label: "L3 (Stick)" },
-+  { id: "rs", label: "R3 (Stick)" },
++  { id: "ls", label: "L3 (Left stick)" },
++  { id: "rs", label: "R3 (Right stick)" },
 +  { id: "up", label: "D-Pad Up" },
 +  { id: "down", label: "D-Pad Down" },
 +  { id: "left", label: "D-Pad Left" },
@@ -5537,6 +6758,13 @@ index 6d49228..aad3f57 100644
 +  { id: "75", label: "Short (75%)" },
 +  { id: "50", label: "Hair (50%)" },
 +  { id: "30", label: "Instant (30%)" },
++] as const;
++
++const DISPLAY_TOPOLOGY_OPTIONS = [
++  { id: "external", label: "TV / External only" },
++  { id: "internal", label: "Built-in screen only" },
++  { id: "extend", label: "Extend displays" },
++  { id: "clone", label: "Duplicate displays" },
 +] as const;
 +
 +function labelOf(options: readonly { id: string; label: string }[], id: string) {
@@ -5578,6 +6806,7 @@ index 6d49228..aad3f57 100644
 +let availableCache: boolean | null = null;
 +let sharedStatus: Status | null = null;
 +let sharedBusy: string | null = null;
++let sharedEmbeddedBusy = false;
 +const subscribers = new Set<() => void>();
 +
 +function notifyShared() {
@@ -5594,19 +6823,75 @@ index 6d49228..aad3f57 100644
 +  notifyShared();
 +}
 +
++/** Re-enables the built-in Ally controller immediately (callable from touch banner or toggle). */
++export async function reenableEmbeddedController(): Promise<void> {
++  if (!isTauri || sharedEmbeddedBusy) return;
++  sharedEmbeddedBusy = true;
++  publishBusy("Re-enabling built-in controller…");
++  if (sharedStatus?.ally?.controller) {
++    publishStatus({
++      ...sharedStatus,
++      ally: { ...sharedStatus.ally, controller: { ...sharedStatus.ally.controller, embeddedEnabled: true } },
++    });
++  }
++  try {
++    const next = await invoke<Status>("handheld_set_embedded_controller", { enabled: true });
++    publishStatus(next);
++    toast("Built-in controller re-enabled");
++  } catch (error) {
++    toast(errorText(error), "warn");
++    void invoke<Status | null>("handheld_status").then((fresh) => { if (fresh !== null) publishStatus(fresh); }, () => {});
++  } finally {
++    sharedEmbeddedBusy = false;
++    publishBusy(null);
++  }
++}
++
++/** True only on detected ASUS ROG Ally handhelds (Original Ally, Ally X, Xbox Ally, Xbox Ally X). */
++export function useHandheldIsAlly(): boolean {
++  const available = useHandheldAvailable();
++  const [isAlly, setIsAlly] = useState<boolean>(() => !!sharedStatus?.ally);
++  useEffect(() => {
++    const sync = () => setIsAlly(!!sharedStatus?.ally);
++    subscribers.add(sync);
++    sync();
++    if (available && isTauri && !sharedStatus && !absent) {
++      void invoke<Status | null>("handheld_status").then((next) => {
++        if (next === null) absent = true;
++        publishStatus(next);
++      }, () => {});
++    }
++    return () => { subscribers.delete(sync); };
++  }, [available]);
++  return isAlly;
++}
++
++let dockListenerBound = false;
++
 +/** True only on detected handheld PCs (ROG Ally, ROG Xbox Ally, Legion Go). Cached after first check. */
 +export function useHandheldAvailable(): boolean {
 +  const [available, setAvailable] = useState<boolean>(() => availableCache ?? false);
 +  useEffect(() => {
 +    if (!isTauri) return;
++    const ensureDockListener = () => {
++      if (dockListenerBound) return;
++      dockListenerBound = true;
++      void listen<{ docked?: boolean; summary?: string }>("aster:dock", (event) => {
++        const msg = event.payload?.summary?.trim();
++        if (msg) toast(msg);
++        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("aster-display-modes-changed"));
++      }).catch(() => { dockListenerBound = false; });
++    };
 +    if (availableCache !== null) {
 +      setAvailable(availableCache);
++      if (availableCache) ensureDockListener();
 +      return;
 +    }
 +    let alive = true;
 +    void invoke<boolean>("handheld_available").then((value) => {
 +      availableCache = !!value;
 +      if (!value) absent = true;
++      if (value) ensureDockListener();
 +      if (alive) setAvailable(!!value);
 +    }, () => {});
 +    return () => { alive = false; };
@@ -5706,7 +6991,7 @@ index 6d49228..aad3f57 100644
  
  /** The power limit and the battery protection of a handheld PC, and its maker's own programs. Empty anywhere else. */
 -export function useHandheldControls(active: boolean, openApp: (app: Game) => void): HandheldControl[] {
-+export function useHandheldControls(active: boolean, openApp: (app: Game) => void, leave: (action: () => void) => void, openSystem?: () => void): HandheldControl[] {
++export function useHandheldControls(active: boolean, openApp: (app: Game) => void, leave: (action: () => void) => void): HandheldControl[] {
    const games = useStore((state) => state.games);
 -  const [status, setStatus] = useState<Status | null>(null);
 +  const [status, setStatusState] = useState<Status | null>(sharedStatus);
@@ -5720,12 +7005,12 @@ index 6d49228..aad3f57 100644
    const generation = useRef(0);
 +  const wanted = useRef<{ position: number; watts: number | null } | null>(null);
 +  const timer = useRef(0);
-+
+ 
 +  const setStatus = (next: Status | null) => {
 +    publishStatus(next);
 +    if (live.current) setStatusState(next);
 +  };
- 
++
 +  useEffect(() => {
 +    const sync = () => { if (live.current) setStatusState(sharedStatus); };
 +    subscribers.add(sync);
@@ -5738,13 +7023,14 @@ index 6d49228..aad3f57 100644
 +  const togglingArmoury = useRef(false);
 +  const settingVram = useRef(false);
 +  const writingHid = useRef(false);
++  const updatingDock = useRef(false);
    const load = () => {
 -    if (writing.current || charging.current || wanted.current) return;
-+    if (writing.current || charging.current || switchingMode.current || togglingVrr.current || settingFps.current || togglingArmoury.current || settingVram.current || writingHid.current || wanted.current) return;
++    if (writing.current || charging.current || switchingMode.current || togglingVrr.current || settingFps.current || togglingArmoury.current || settingVram.current || writingHid.current || updatingDock.current || sharedEmbeddedBusy || wanted.current) return;
      const request = ++generation.current;
      void invoke<Status | null>("handheld_status").then((next) => {
        if (next === null) absent = true;
-@@ -60,6 +333,7 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -60,6 +408,7 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
      try {
        while (wanted.current) {
          const next = wanted.current;
@@ -5752,7 +7038,7 @@ index 6d49228..aad3f57 100644
          try {
            const applied = await invoke<Status>("handheld_set_limit", { watts: next.watts });
            refused = false;
-@@ -72,6 +346,7 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -72,6 +421,7 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
        }
      } finally {
        writing.current = false;
@@ -5760,7 +7046,7 @@ index 6d49228..aad3f57 100644
        if (live.current) {
          setDraft(null);
          if (refused) load();
-@@ -86,17 +361,69 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -86,17 +436,69 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
      let stop: (() => void) | undefined;
      // The charger, another program or the other panel changed it.
      void listen("aster:handheld", load).then((off) => { if (live.current) stop = off; else off(); }, () => {});
@@ -5830,7 +7116,7 @@ index 6d49228..aad3f57 100644
    const power = status?.power;
    if (power) {
      const max = power.max - power.min + 1;
-@@ -107,26 +434,410 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
+@@ -107,26 +509,482 @@ export function useHandheldControls(active: boolean, openApp: (app: Game) => voi
        wanted.current = { position, watts: wattsAt(power.min, position) };
        setDraft(position);
        window.clearTimeout(timer.current);
@@ -5853,14 +7139,14 @@ index 6d49228..aad3f57 100644
 +      kind: "toggle",
 +      checked: paused,
 +      detail: paused
-+        ? "Active · Armoury Crate auto-restores on exit"
-+        : "Armoury Crate active · auto-restores on exit",
++        ? "Active · Armoury Crate resumes on exit"
++        : "Off · Armoury Crate manages power",
 +      run: () => {
 +        if (togglingArmoury.current) return;
 +        togglingArmoury.current = true;
 +        generation.current++;
 +        const nextPause = !paused;
-+        publishBusy(nextPause ? "Pausing Armoury Crate (approve UAC)…" : "Handing control back to Armoury Crate…");
++        publishBusy(nextPause ? "Taking power control from Armoury Crate…" : "Handing power control back to Armoury Crate…");
 +        void invoke<Status>("handheld_set_armoury_control", { pauseArmoury: nextPause })
 +          .then((next) => {
 +            if (live.current) setStatus(next);
@@ -5872,10 +7158,36 @@ index 6d49228..aad3f57 100644
 +      },
 +    });
 +  }
++  if (ally?.dock?.docked) {
++    const topo = ally.dock.topology || "external";
++    controls.push({
++      id: "handheld:display-topology",
++      label: "Screen output",
++      icon: "layoutFull",
++      group: "display",
++      kind: "choice",
++      value: topo,
++      detail: labelOf(DISPLAY_TOPOLOGY_OPTIONS, topo),
++      options: DISPLAY_TOPOLOGY_OPTIONS,
++      select: (id) => {
++        if (updatingDock.current) return;
++        updatingDock.current = true;
++        generation.current++;
++        publishBusy(`Switching to ${labelOf(DISPLAY_TOPOLOGY_OPTIONS, id)}…`);
++        if (status?.ally?.dock) setStatus({ ...status, ally: { ...status.ally, dock: { ...status.ally.dock, topology: id } } });
++        void invoke<Status>("handheld_set_display_topology", { topology: id })
++          .then((next) => {
++            if (live.current) setStatus(next);
++            if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("aster-display-modes-changed"));
++          }, (error) => { toast(errorText(error), "warn"); load(); })
++          .finally(() => { updatingDock.current = false; publishBusy(null); });
++      },
++    });
++  }
 +  if (ally?.vrrSupported) {
 +    controls.push({
 +      id: "handheld:vrr",
-+      label: "VRR (FreeSync)",
++      label: "Variable refresh rate (VRR)",
 +      icon: "refreshRate",
 +      group: "display",
 +      kind: "toggle",
@@ -5948,15 +7260,18 @@ index 6d49228..aad3f57 100644
 +          setStatus({ ...status, ally: { ...status.ally, ...patch } });
 +        }
 +        void invoke<Status>("handheld_set_gpu_feature", { feature: key, on: nextOn })
-+          .then((next) => { if (live.current) setStatus(next); }, (error) => { toast(errorText(error), "warn"); load(); })
++          .then((next) => {
++            if (live.current) setStatus(next);
++            if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("aster-amd-controls-changed"));
++          }, (error) => { toast(errorText(error), "warn"); load(); })
 +          .finally(() => { togglingVrr.current = false; publishBusy(null); });
 +      },
 +    });
 +  };
 +  addGpuToggle("fsr4", "AMD FSR 4", ally?.fsr4Supported, ally?.fsr4Enabled);
 +  addGpuToggle("rsr", "Radeon Super Resolution", ally?.rsrSupported, ally?.rsrEnabled);
-+  addGpuToggle("afmf", "Fluid Motion Frames", ally?.afmfSupported, ally?.afmfEnabled);
-+  addGpuToggle("ris", "Image Sharpening", ally?.risSupported, ally?.risEnabled);
++  addGpuToggle("afmf", "AMD Fluid Motion Frames", ally?.afmfSupported, ally?.afmfEnabled);
++  addGpuToggle("ris", "Radeon Image Sharpening", ally?.risSupported, ally?.risEnabled);
 +  if (ally?.vramChoicesMb && ally.vramChoicesMb.length >= 2) {
 +    const currentMb = ally.vramMb ?? null;
 +    controls.push({
@@ -5966,7 +7281,7 @@ index 6d49228..aad3f57 100644
 +      group: "display",
 +      kind: "choice",
 +      value: currentMb !== null ? String(currentMb) : "",
-+      detail: currentMb !== null ? `${formatVram(currentMb)} · Restart to apply` : "Restart to apply",
++      detail: currentMb !== null ? `${formatVram(currentMb)} · Restart required` : "Restart required",
 +      options: ally.vramChoicesMb.map((mb) => ({ id: String(mb), label: formatVram(mb) })),
 +      select: (id) => {
 +        const megabytes = Number(id);
@@ -5990,56 +7305,32 @@ index 6d49228..aad3f57 100644
 +        setStatus({ ...status, ally: { ...status.ally, controller: { ...status.ally.controller, ...patch } } });
 +      }
 +    };
-+    const applyRgb = (effect: string, color: string, brightness: number, msg: string) => {
-+      if (writingHid.current) return;
-+      writingHid.current = true;
-+      generation.current++;
-+      publishBusy(msg);
-+      updateCtrl({ rgbEffect: effect, rgbColor: color, rgbBrightness: brightness });
-+      void invoke<Status>("handheld_set_rgb", { effect, color, brightness })
-+        .then((next) => { if (live.current) setStatus(next); }, (error) => { toast(errorText(error), "warn"); load(); })
-+        .finally(() => { writingHid.current = false; publishBusy(null); });
-+    };
++    // 1. Embedded controller first so it is immediately accessible by touch.
 +    controls.push({
-+      id: "handheld:rgb-effect",
-+      label: "Stick RGB effect",
-+      icon: "brightness",
++      id: "handheld:embedded",
++      label: "Embedded controller",
++      icon: "gamepad",
 +      group: "controller",
-+      kind: "choice",
-+      value: ctrl.rgbEffect,
-+      detail: labelOf(RGB_EFFECTS, ctrl.rgbEffect),
-+      options: RGB_EFFECTS,
-+      select: (id) => applyRgb(id, ctrl.rgbColor, ctrl.rgbBrightness, `Setting stick lighting to ${labelOf(RGB_EFFECTS, id)}…`),
++      kind: "toggle",
++      checked: ctrl.embeddedEnabled,
++      detail: ctrl.embeddedEnabled ? "Built-in gamepad active" : "Disabled · Tap to re-enable",
++      run: () => {
++        if (sharedEmbeddedBusy) return;
++        const nextEnabled = !ctrl.embeddedEnabled;
++        if (nextEnabled) {
++          void reenableEmbeddedController();
++          return;
++        }
++        sharedEmbeddedBusy = true;
++        generation.current++;
++        publishBusy("Disabling built-in controller…");
++        updateCtrl({ embeddedEnabled: false });
++        void invoke<Status>("handheld_set_embedded_controller", { enabled: false })
++          .then((next) => { if (live.current) setStatus(next); }, (error) => { toast(errorText(error), "warn"); load(); })
++          .finally(() => { sharedEmbeddedBusy = false; publishBusy(null); });
++      },
 +    });
-+    if (ctrl.rgbEffect === "static" || ctrl.rgbEffect === "breathing") {
-+      controls.push({
-+        id: "handheld:rgb-color",
-+        label: "Stick RGB color",
-+        icon: "brightness",
-+        group: "controller",
-+        kind: "choice",
-+        value: ctrl.rgbColor,
-+        detail: labelOf(RGB_COLORS, ctrl.rgbColor),
-+        options: RGB_COLORS,
-+        select: (id) => applyRgb(ctrl.rgbEffect, id, ctrl.rgbBrightness, `Setting stick color to ${labelOf(RGB_COLORS, id)}…`),
-+      });
-+    }
-+    if (ctrl.rgbEffect !== "off") {
-+      controls.push({
-+        id: "handheld:rgb-brightness",
-+        label: "Stick RGB brightness",
-+        icon: "brightness",
-+        group: "controller",
-+        kind: "choice",
-+        value: String(ctrl.rgbBrightness),
-+        detail: labelOf(RGB_BRIGHTNESS, String(ctrl.rgbBrightness)),
-+        options: RGB_BRIGHTNESS,
-+        select: (id) => {
-+          const level = Number(id);
-+          if (Number.isInteger(level)) applyRgb(ctrl.rgbEffect, ctrl.rgbColor, level, `Setting stick brightness to ${labelOf(RGB_BRIGHTNESS, id)}…`);
-+        },
-+      });
-+    }
++    // 2. Haptics & vibration.
 +    const applyVibration = (grip: number, trigger: number) => {
 +      if (writingHid.current) return;
 +      writingHid.current = true;
@@ -6078,6 +7369,7 @@ index 6d49228..aad3f57 100644
 +        adjust: (dir) => applyVibration(ctrl.vibration, (trigStep + dir) * 10),
 +      });
 +    }
++    // 3. Stick deadzone & trigger actuation.
 +    const dzStep = Math.round(ctrl.stickDeadzone / 5);
 +    const applyDeadzone = (inner: number) => {
 +      if (writingHid.current) return;
@@ -6123,6 +7415,7 @@ index 6d49228..aad3f57 100644
 +          .finally(() => { writingHid.current = false; publishBusy(null); });
 +      },
 +    });
++    // 4. Hardware rear paddles (M2 Left / M1 Right).
 +    const applyBack = (left: string, right: string, label: string) => {
 +      if (writingHid.current) return;
 +      writingHid.current = true;
@@ -6135,7 +7428,7 @@ index 6d49228..aad3f57 100644
 +    };
 +    controls.push({
 +      id: "handheld:back-left",
-+      label: "Back button M2 (Left)",
++      label: "Left back button (M2)",
 +      icon: "gamepad",
 +      group: "controller",
 +      kind: "choice",
@@ -6146,7 +7439,7 @@ index 6d49228..aad3f57 100644
 +    });
 +    controls.push({
 +      id: "handheld:back-right",
-+      label: "Back button M1 (Right)",
++      label: "Right back button (M1)",
 +      icon: "gamepad",
 +      group: "controller",
 +      kind: "choice",
@@ -6155,26 +7448,57 @@ index 6d49228..aad3f57 100644
 +      options: BACK_BUTTON_OPTIONS,
 +      select: (id) => applyBack(ctrl.backLeft, id, `M1 → ${labelOf(BACK_BUTTON_OPTIONS, id)}`),
 +    });
++    // 5. Stick RGB lighting.
++    const applyRgb = (effect: string, color: string, brightness: number, msg: string) => {
++      if (writingHid.current) return;
++      writingHid.current = true;
++      generation.current++;
++      publishBusy(msg);
++      updateCtrl({ rgbEffect: effect, rgbColor: color, rgbBrightness: brightness });
++      void invoke<Status>("handheld_set_rgb", { effect, color, brightness })
++        .then((next) => { if (live.current) setStatus(next); }, (error) => { toast(errorText(error), "warn"); load(); })
++        .finally(() => { writingHid.current = false; publishBusy(null); });
++    };
 +    controls.push({
-+      id: "handheld:embedded",
-+      label: "Embedded controller",
-+      icon: "gamepad",
++      id: "handheld:rgb-effect",
++      label: "Stick lighting effect",
++      icon: "brightness",
 +      group: "controller",
-+      kind: "toggle",
-+      checked: ctrl.embeddedEnabled,
-+      detail: ctrl.embeddedEnabled ? "Built-in gamepad active" : "Disabled · auto-enables on exit",
-+      run: () => {
-+        if (writingHid.current) return;
-+        writingHid.current = true;
-+        generation.current++;
-+        const nextEnabled = !ctrl.embeddedEnabled;
-+        publishBusy(nextEnabled ? "Enabling built-in controller…" : "Disabling built-in controller…");
-+        updateCtrl({ embeddedEnabled: nextEnabled });
-+        void invoke<Status>("handheld_set_embedded_controller", { enabled: nextEnabled })
-+          .then((next) => { if (live.current) setStatus(next); }, (error) => { toast(errorText(error), "warn"); load(); })
-+          .finally(() => { writingHid.current = false; publishBusy(null); });
-+      },
++      kind: "choice",
++      value: ctrl.rgbEffect,
++      detail: labelOf(RGB_EFFECTS, ctrl.rgbEffect),
++      options: RGB_EFFECTS,
++      select: (id) => applyRgb(id, ctrl.rgbColor, ctrl.rgbBrightness, `Setting stick lighting to ${labelOf(RGB_EFFECTS, id)}…`),
 +    });
++    if (ctrl.rgbEffect === "static" || ctrl.rgbEffect === "breathing") {
++      controls.push({
++        id: "handheld:rgb-color",
++        label: "Stick lighting color",
++        icon: "brightness",
++        group: "controller",
++        kind: "choice",
++        value: ctrl.rgbColor,
++        detail: labelOf(RGB_COLORS, ctrl.rgbColor),
++        options: RGB_COLORS,
++        select: (id) => applyRgb(ctrl.rgbEffect, id, ctrl.rgbBrightness, `Setting stick color to ${labelOf(RGB_COLORS, id)}…`),
++      });
++    }
++    if (ctrl.rgbEffect !== "off") {
++      controls.push({
++        id: "handheld:rgb-brightness",
++        label: "Stick lighting brightness",
++        icon: "brightness",
++        group: "controller",
++        kind: "choice",
++        value: String(ctrl.rgbBrightness),
++        detail: labelOf(RGB_BRIGHTNESS, String(ctrl.rgbBrightness)),
++        options: RGB_BRIGHTNESS,
++        select: (id) => {
++          const level = Number(id);
++          if (Number.isInteger(level)) applyRgb(ctrl.rgbEffect, ctrl.rgbColor, level, `Setting stick brightness to ${labelOf(RGB_BRIGHTNESS, id)}…`);
++        },
++      });
++    }
 +  }
    const charge = status?.charge;
 -  if (charge != null) {
@@ -6219,20 +7543,54 @@ index 6d49228..aad3f57 100644
 +        .finally(() => { charging.current = false; publishBusy(null); });
      } });
    }
-+  if (ally && (ally.cpuTemp != null || ally.gpuTemp != null || ally.fanRpm != null)) {
-+    const sensorDetail = [
-+      ally.cpuTemp != null ? `CPU ${ally.cpuTemp}°C` : "",
-+      ally.gpuTemp != null ? `GPU ${ally.gpuTemp}°C` : "",
-+      ally.fanRpm != null ? `${ally.fanRpm} RPM` : "",
-+    ].filter(Boolean).join(" · ");
++  if (ally?.dock) {
++    const dock = ally.dock;
++    const saveDock = (patch: Partial<Pick<AllyDock, "autoDisplay" | "autoTurbo" | "autoController">>, msg: string) => {
++      if (updatingDock.current) return;
++      updatingDock.current = true;
++      generation.current++;
++      const nextDock = { ...dock, ...patch };
++      publishBusy(msg);
++      if (status?.ally) setStatus({ ...status, ally: { ...status.ally, dock: nextDock } });
++      void invoke<Status>("handheld_set_dock_prefs", {
++        autoDisplay: nextDock.autoDisplay,
++        autoTurbo: nextDock.autoTurbo,
++        autoController: nextDock.autoController,
++      })
++        .then((next) => { if (live.current) setStatus(next); }, (error) => { toast(errorText(error), "warn"); load(); })
++        .finally(() => { updatingDock.current = false; publishBusy(null); });
++    };
 +    controls.push({
-+      id: "handheld:sensors",
-+      label: "Hardware monitor",
++      id: "handheld:dock-display",
++      label: "Dock TV auto-switch",
++      icon: "layoutFull",
++      group: "device",
++      kind: "toggle",
++      checked: dock.autoDisplay,
++      detail: dock.docked ? "Docked · External display detected" : "Switch to TV only when docked",
++      run: () => saveDock({ autoDisplay: !dock.autoDisplay }, "Updating dock display mode…"),
++    });
++    controls.push({
++      id: "handheld:dock-turbo",
++      label: "Auto Turbo when docked",
 +      icon: "activity",
 +      group: "device",
-+      kind: "action",
-+      detail: sensorDetail,
-+      run: () => openSystem ? openSystem() : load(),
++      kind: "toggle",
++      checked: dock.autoTurbo,
++      detail: dock.autoTurbo ? "Boosts to Turbo on dock · restores on undock" : "Keep current mode when docked",
++      run: () => saveDock({ autoTurbo: !dock.autoTurbo }, "Updating dock power mode…"),
++    });
++    controls.push({
++      id: "handheld:dock-controller",
++      label: "Dock controller handoff",
++      icon: "gamepad",
++      group: "device",
++      kind: "toggle",
++      checked: dock.autoController,
++      detail: dock.externalControllers > 0
++        ? `${dock.externalControllers} external controller${dock.externalControllers > 1 ? "s" : ""} connected`
++        : "Pause built-in gamepad for external controllers",
++      run: () => saveDock({ autoController: !dock.autoController }, "Updating dock controller handoff…"),
 +    });
 +  }
 +  if (gameBar) {
@@ -6247,6 +7605,30 @@ index 6d49228..aad3f57 100644
    }
    return controls;
  }
+diff --git a/src/usePowerControls.ts b/src/usePowerControls.ts
+index 7cd7af6..bfe5cae 100644
+--- a/src/usePowerControls.ts
++++ b/src/usePowerControls.ts
+@@ -75,8 +75,10 @@ export function usePowerControls(enabled: boolean, host?: RefObject<HTMLElement
+     active.current = true;
+     setPending(writing.current);
+     void refresh();
++    const sync = () => { if (!writing.current) void refresh(); };
++    window.addEventListener("aster-power-controls-changed", sync);
+     const timer = window.setInterval(() => { if (!writing.current && !(host?.current?.ownerDocument ?? document).hidden) void refresh(); }, 5000);
+-    return () => { active.current = false; revision.current++; window.clearInterval(timer); };
++    return () => { active.current = false; revision.current++; window.removeEventListener("aster-power-controls-changed", sync); window.clearInterval(timer); };
+   }, [enabled]);
+ 
+   const write = async (apply: () => Promise<Status | void>, failure = errorLabel) => {
+@@ -87,6 +89,7 @@ export function usePowerControls(enabled: boolean, host?: RefObject<HTMLElement
+     try {
+       const current = await apply();
+       if (current && active.current) setStatus(current);
++      window.dispatchEvent(new CustomEvent("aster-power-controls-changed"));
+     } catch (cause) {
+       if (active.current) {
+         toast(label(failure(cause)), "warn");
 diff --git a/src/views/Apps.tsx b/src/views/Apps.tsx
 index 59fc0f8..d75f132 100644
 --- a/src/views/Apps.tsx
