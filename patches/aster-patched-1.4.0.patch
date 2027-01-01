@@ -1,4 +1,4 @@
-diff --git a/src-tauri/src/apps.rs b/src-tauri/src/apps.rs
+﻿diff --git a/src-tauri/src/apps.rs b/src-tauri/src/apps.rs
 index 52ebbd0..f5fc851 100644
 --- a/src-tauri/src/apps.rs
 +++ b/src-tauri/src/apps.rs
@@ -879,7 +879,7 @@ index 7d482d8..8c8d272 100644
      fn ubisoft_sync_hides_only_known_progress_titles() {
          for title in ["Ubisoft Connect", "UPLAY", "Ubisoft Connect PC",
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index c1d138a..783f215 100644
+index c1d138a..72e3f63 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
 @@ -452,7 +452,7 @@ fn snapshot_inner(state: &AppState, include_covers: bool) -> Vec<Game> {
@@ -908,7 +908,7 @@ index c1d138a..783f215 100644
              if game.source != "custom" || game.is_app() { return true; }
              let Some(entry) = custom.get(game.source_id.as_str()) else { return false };
              if entry.rom_path.is_some() && game.emulated_title_path == entry.rom_path {
-@@ -2185,7 +2186,43 @@ async fn get_epic_achievement_catalog(state: State<'_, AppState>, id: String) ->
+@@ -2185,7 +2186,45 @@ async fn get_epic_achievement_catalog(state: State<'_, AppState>, id: String) ->
  #[tauri::command]
  async fn get_achievements(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<Vec<model::Achievement>, String> {
      if library::launchers::has_lists(&id) {
@@ -936,8 +936,10 @@ index c1d138a..783f215 100644
 +                        if !list.is_empty() {
 +                            let earned = list.iter().filter(|a| a.unlocked).count() as u32;
 +                            let total = list.len() as u32;
++                            let prev_earned = entry.achievements.as_ref().map_or(0, |s| s.unlocked);
++                            let effective_earned = earned.max(prev_earned).min(total);
 +                            let mut summary = entry.achievements.clone().unwrap_or_default();
-+                            summary.count(earned, total);
++                            summary.count(effective_earned, total);
 +                            if entry.achievements.as_ref() != Some(&summary) {
 +                                entry.achievements = Some(summary);
 +                                changed = true;
@@ -953,7 +955,7 @@ index c1d138a..783f215 100644
      }
      let game = snapshot(&state).into_iter().find(|game| game.id == id).or_else(|| {
          state.cache.lock().unwrap().gamepass.games.iter().find(|game| game.id == id).cloned()
-@@ -3454,6 +3491,9 @@ async fn remove_library_entry_and_snapshot(app: AppHandle, id: String, prefix: &
+@@ -3454,6 +3493,9 @@ async fn remove_library_entry_and_snapshot(app: AppHandle, id: String, prefix: &
  /// Takes an app off the Apps tab for good: a known one doesn't come back by itself.
  #[tauri::command]
  async fn remove_app(app: AppHandle, id: String) -> Result<Vec<Game>, String> {
@@ -963,7 +965,7 @@ index c1d138a..783f215 100644
      remove_library_entry_and_snapshot(app, id, "app:").await
  }
  
-@@ -4681,8 +4721,11 @@ pub fn run() {
+@@ -4681,8 +4723,11 @@ pub fn run() {
              power_settings::power_settings_set_plan,
              power_settings::power_settings_set_boost,
              power_settings::power_settings_set_profile,
@@ -976,7 +978,7 @@ index c1d138a..783f215 100644
              amd_controls::amd_controls_status,
              amd_controls::amd_controls_set,
 diff --git a/src-tauri/src/library/launchers.rs b/src-tauri/src/library/launchers.rs
-index 246f355..1f875fb 100644
+index 246f355..c0743e3 100644
 --- a/src-tauri/src/library/launchers.rs
 +++ b/src-tauri/src/library/launchers.rs
 @@ -192,12 +192,23 @@ pub(super) fn watched_folders(source: &str) -> Vec<(PathBuf, bool)> {
@@ -1004,7 +1006,7 @@ index 246f355..1f875fb 100644
          },
      }
      out.retain(|(folder, _)| folder.is_dir());
-@@ -210,6 +221,555 @@ fn roaming(folder: &str) -> Option<PathBuf> {
+@@ -210,6 +221,581 @@ fn roaming(folder: &str) -> Option<PathBuf> {
      std::env::var_os("APPDATA").map(PathBuf::from).filter(|path| path.is_absolute()).map(|path| path.join(folder))
  }
  
@@ -1424,7 +1426,7 @@ index 246f355..1f875fb 100644
 +        let Some(key) = item.provider_id.as_deref().map(str::to_ascii_lowercase) else { continue };
 +        if let Some(at) = unlocked.get(&key) {
 +            item.unlocked = true;
-+            item.unlocked_at = *at;
++            if item.unlocked_at.is_none() { item.unlocked_at = *at; }
 +            item.secret = false;
 +        }
 +    }
@@ -1471,12 +1473,38 @@ index 246f355..1f875fb 100644
 +        }
 +    };
 +    let source = game.source.clone();
++    let launcher_key = game.launcher_key.clone();
++    let install_dir = game.install_dir.clone();
 +    let saves = tauri::async_runtime::spawn_blocking(move || {
 +        let mut folders = emulator_saves();
 +        if source == "hydra" {
 +            if let Some(hook) = hydra_hook() { folders.insert(0, hook); }
 +        }
-+        earned(appid, &folders).unwrap_or_default()
++        let mut merged = earned(appid, &folders);
++        match source.as_str() {
++            "hydra" => {
++                if let (Some(game_key), Some(data)) = (launcher_key.as_deref(), hydra_data().filter(|d| d.join("hydra-db").join("CURRENT").is_file())) {
++                    if let Ok(entries) = super::level_db::read(&data.join("hydra-db"), &[b"!gameAchievements!", b"!pending-achievement-sync!"]) {
++                        let from_db = hydra_db_unlocks(&entries, game_key);
++                        if !from_db.is_empty() { merge_earned(&mut merged, from_db); }
++                    }
++                }
++            }
++            "kryoto" => {
++                if let Some(data) = roaming("to.kryo.desktop") {
++                    merge_kryoto_unlocks(&data, appid, &mut merged);
++                }
++            }
++            "ascendara" => {
++                if let Some(dir) = install_dir.as_deref().map(Path::new).filter(|p| here(p)) {
++                    let watcher = extra(&dir.join("achievements.ascendara.json"));
++                    let from_watcher = ascendara_watcher_earned(&watcher);
++                    if !from_watcher.is_empty() { merge_earned(&mut merged, from_watcher); }
++                }
++            }
++            _ => {}
++        }
++        merged.unwrap_or_default()
 +    }).await.unwrap_or_default();
 +    Ok((Some(appid), apply_unlocks_to_schema(schema, &saves)))
 +}
@@ -1560,7 +1588,7 @@ index 246f355..1f875fb 100644
  /// A file as JSON; None when it isn't there.
  pub(crate) fn json(path: &Path) -> Result<Option<Value>, String> {
      let told = |error: &dyn std::fmt::Display| format!("{}: {error}", path.file_name().unwrap_or_default().to_string_lossy());
-@@ -306,24 +866,192 @@ fn pictures(own: &[&str], folder: &Path, used: &mut bool) -> Vec<String> {
+@@ -306,24 +892,192 @@ fn pictures(own: &[&str], folder: &Path, used: &mut bool) -> Vec<String> {
  
  // ---- Achievements of games played outside Steam ---------------------------------------------------
  
@@ -1582,12 +1610,12 @@ index 246f355..1f875fb 100644
 +    }
 +    out
 +}
-+
+ 
+-/// What was unlocked, from the first of `folders` that has it.
 +fn truthy_flag(value: &str) -> bool {
 +    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 +}
- 
--/// What was unlocked, from the first of `folders` that has it.
++
 +/// Parses CODEX, RUNE and OnlineFix achievement INI files (`[NAME]` sections with
 +/// `Achieved=1`/`achieved=true` and optional unlock timestamp).
 +fn parse_ini_unlocks(text: &str) -> Earned {
@@ -1764,7 +1792,57 @@ index 246f355..1f875fb 100644
  }
  
  pub(crate) fn listed(definitions: &[Value], earned: &Earned) -> Vec<Achievement> {
-@@ -415,6 +1143,7 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
+@@ -362,9 +1116,48 @@ fn hydra_hook() -> Option<PathBuf> {
+     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("hydra-neo").join("achievement-hook")).filter(|folder| here(folder))
+ }
+ 
++fn hydra_db_unlocks(entries: &super::level_db::Entries, game_key: &str) -> Earned {
++    let mut out = Earned::new();
++    let mut add = |name: &str, at: Option<i64>| {
++        if name.is_empty() { return; }
++        let entry = out.entry(name.to_lowercase()).or_insert(at);
++        if entry.is_none() { *entry = at; }
++    };
++    if let Some(raw) = entries.get(format!("!gameAchievements!{game_key}").as_bytes()) {
++        if let Ok(record) = serde_json::from_slice::<Value>(raw) {
++            for one in field(&record, "unlockedAchievements").as_array().into_iter().flatten() {
++                add(text(one, "name"), when(field(one, "unlockTime")));
++            }
++            for one in field(&record, "achievements").as_array().into_iter().flatten() {
++                let at = when(field(one, "unlockTime"));
++                let unlocked = yes(field(one, "unlocked")) || (field(one, "unlocked").is_null() && at.is_some());
++                if unlocked { add(text(one, "name"), at); }
++            }
++        }
++    }
++    let pending_prefix = b"!pending-achievement-sync!";
++    for (key, raw) in entries.iter().filter(|(k, _)| k.starts_with(pending_prefix)) {
++        let suffix = &key[pending_prefix.len()..];
++        let matches = suffix == game_key.as_bytes()
++            || serde_json::from_slice::<Value>(suffix).ok()
++                .and_then(|arr| arr.as_array().and_then(|a| a.get(2)).and_then(Value::as_str).map(|s| s == game_key))
++                .unwrap_or(false);
++        if !matches { continue; }
++        if let Ok(record) = serde_json::from_slice::<Value>(raw) {
++            for one in field(&record, "achievements").as_array().into_iter().flatten() {
++                add(text(one, "name"), when(field(one, "unlockTime")));
++            }
++        }
++    }
++    out
++}
++
+ fn hydra() -> Reading {
+     let Some(data) = hydra_data().filter(|data| data.join("hydra-db").join("CURRENT").is_file()) else { return Ok((Vec::new(), None)) };
+-    let entries = super::level_db::read(&data.join("hydra-db"), &[b"!games!", b"!gameShopAssets!", b"!emulators!", b"!retroarch!config"])?;
++    let entries = super::level_db::read(&data.join("hydra-db"), &[
++        b"!games!", b"!gameShopAssets!", b"!emulators!", b"!retroarch!config",
++        b"!gameAchievements!", b"!pending-achievement-sync!",
++    ])?;
+     let saves: Vec<PathBuf> = hydra_hook().into_iter().chain(emulator_saves()).collect();
+     Ok((hydra_games(&entries, &data.join("Assets"), &saves), None))
+ }
+@@ -415,6 +1208,7 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
          let coded = |text: &str| percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string();
          let id: String = format!("{shop}-{object}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
          let mut row = Game::new("hydra", id, title, Launch::Uri { uri: format!("hydralauncher://run?shop={}&objectId={}", coded(shop), coded(object)) });
@@ -1772,7 +1850,19 @@ index 246f355..1f875fb 100644
          row.installed = false;
          let path = PathBuf::from(text(&game, "executablePath"));
          let program = program(&path);
-@@ -455,9 +1184,100 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
+@@ -447,7 +1241,10 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
+         let app = Some(field(&game, "objectId")).filter(|_| shop == "steam").and_then(steam_app);
+         about_steam(&mut row, app);
+         if row.art.cover.is_empty() { row.art.cover = wide; }
+-        let list = app.and_then(|app| Some(listed(&definitions(program), &earned(app, saves)?))).unwrap_or_default();
++        let mut got = app.and_then(|app| earned(app, saves));
++        let from_db = hydra_db_unlocks(entries, &format!("{shop}:{object}"));
++        if !from_db.is_empty() { merge_earned(&mut got, from_db); }
++        let list = got.as_ref().map(|got| listed(&definitions(program), got)).unwrap_or_default();
+         let count = |key: &str| field(&game, key).as_f64().filter(|count| *count >= 0.0 && *count < 1e6).map(|count| count as u32);
+         Some(Found { game: row, list, unlocked: count("unlockedAchievementCount"), total: count("achievementCount"), pictures: used.then(|| own_pictures.to_owned()) })
+     }).collect()
+@@ -455,9 +1252,100 @@ fn hydra_games(entries: &super::level_db::Entries, own_pictures: &Path, saves: &
  
  // ---- Kryoto ---------------------------------------------------------------------------------------
  
@@ -1874,7 +1964,30 @@ index 246f355..1f875fb 100644
  }
  
  /// The folder the player keeps their unlocks in, instead of their account.
-@@ -489,6 +1309,7 @@ fn kryoto_games(data: &Path, saves: &[PathBuf]) -> Result<Vec<Found>, String> {
+@@ -478,6 +1366,22 @@ fn kryoto_ledger(data: &Path) -> Value {
+     }).map(|entry| entry.path()).max_by_key(|path| written(path)).map_or(Value::Null, |path| extra(&path))
+ }
+ 
++fn merge_kryoto_unlocks_from(kept: &Value, account: &Value, app: u32, target: &mut Option<Earned>) {
++    let key = app.to_string();
++    let names = field(field(account, "saved"), &key).as_array().into_iter().flatten().filter_map(|name| Some((name.as_str()?, None)));
++    let own = field(field(kept, &key), "unlocks").as_array().into_iter().flatten().map(|one| (text(one, "name"), when(field(one, "unlockedAt"))));
++    for (name, at) in own.chain(names).filter(|(name, _)| !name.is_empty()) {
++        let known = target.get_or_insert_with(Earned::new).entry(name.to_lowercase()).or_insert(at);
++        if known.is_none() { *known = at; }
++    }
++}
++
++fn merge_kryoto_unlocks(data: &Path, app: u32, target: &mut Option<Earned>) {
++    let kept = kryoto_store(data).map(|folder| extra(&folder.join("achievements.json"))).unwrap_or(Value::Null);
++    let account = kryoto_ledger(data);
++    merge_kryoto_unlocks_from(&kept, &account, app, target);
++}
++
+ fn kryoto_games(data: &Path, saves: &[PathBuf]) -> Result<Vec<Found>, String> {
+     let Some(library) = json(&data.join("library.json"))? else { return Ok(Vec::new()) };
+     let games = library.as_array().ok_or("library.json: not a list")?;
+@@ -489,6 +1393,7 @@ fn kryoto_games(data: &Path, saves: &[PathBuf]) -> Result<Vec<Found>, String> {
          // A game it lists for another launcher is that launcher's: Aster has it from there.
          if !plain || title.is_empty() || yes(field(game, "hidden")) || !text(game, "launcher").is_empty() { return None; }
          let mut row = Game::new("kryoto", id, title, Launch::Uri { uri: format!("kryoto://library/{id}") });
@@ -1882,7 +1995,7 @@ index 246f355..1f875fb 100644
          row.installed = false;
          let folder = PathBuf::from(text(game, "installDir"));
          let entries = field(game, "entries").as_array().map_or(&[][..], Vec::as_slice);
-@@ -511,7 +1332,7 @@ fn kryoto_games(data: &Path, saves: &[PathBuf]) -> Result<Vec<Found>, String> {
+@@ -511,18 +1416,13 @@ fn kryoto_games(data: &Path, saves: &[PathBuf]) -> Result<Vec<Found>, String> {
          let app = steam_app(field(game, "steamAppid")).or_else(|| ["cover", "hero", "header", "logo"].iter().find_map(|key| {
              let (_, rest) = text(game, key).split_once("/apps/")?;
              steam_app(&rest.split('/').next()?.into())
@@ -1891,7 +2004,19 @@ index 246f355..1f875fb 100644
          about_steam(&mut row, app);
          let (mut list, mut unlocked) = (Vec::new(), None);
          if let Some(app) = app {
-@@ -572,12 +1393,160 @@ pub(crate) fn starts_for_the_game(game: &Game) -> bool {
+             let key = app.to_string();
+             let mut got = earned(app, saves);
+-            let names = field(field(&account, "saved"), &key).as_array().into_iter().flatten().filter_map(|name| Some((name.as_str()?, None)));
+-            let own = field(field(&kept, &key), "unlocks").as_array().into_iter().flatten().map(|one| (text(one, "name"), when(field(one, "unlockedAt"))));
+-            for (name, at) in own.chain(names).filter(|(name, _)| !name.is_empty()) {
+-                let known = got.get_or_insert_with(Earned::new).entry(name.to_lowercase()).or_insert(at);
+-                if known.is_none() { *known = at; }
+-            }
++            merge_kryoto_unlocks_from(&kept, &account, app, &mut got);
+             let cached = extra(&data.join("achievements").join(format!("{key}.json"))).as_array().cloned().unwrap_or_default();
+             // Nothing unlocked, and nothing that says otherwise: a game played with an emulator Aster can't read
+             // would show a list stuck at zero.
+@@ -572,12 +1472,173 @@ pub(crate) fn starts_for_the_game(game: &Game) -> bool {
          if Path::new(path).file_name().is_some_and(|name| name.eq_ignore_ascii_case(HANDLER)))
  }
  
@@ -2051,11 +2176,24 @@ index 246f355..1f875fb 100644
  }
  
 -fn ascendara_games(folders: &[PathBuf], handler: Option<&Path>) -> Reading {
++fn ascendara_watcher_earned(watcher: &Value) -> Earned {
++    let mut out = Earned::new();
++    for one in field(watcher, "achievements").as_array().into_iter().flatten() {
++        if !yes(field(one, "achieved")) { continue; }
++        let id = first(&[text(one, "achID"), text(one, "name")]);
++        if id.is_empty() { continue; }
++        let at = when(field(one, "unlockTime"));
++        let entry = out.entry(id.to_lowercase()).or_insert(at);
++        if entry.is_none() { *entry = at; }
++    }
++    out
++}
++
 +fn ascendara_games(folders: &[PathBuf], handler: Option<&Path>, saves: &[PathBuf]) -> Reading {
      // With the games folder that lists it, for one the player added.
      let mut rows: Vec<(Value, PathBuf, Option<&PathBuf>)> = Vec::new();
      let mut skipped = None;
-@@ -630,6 +1599,7 @@ fn ascendara_games(folders: &[PathBuf], handler: Option<&Path>) -> Reading {
+@@ -630,6 +1691,7 @@ fn ascendara_games(folders: &[PathBuf], handler: Option<&Path>) -> Reading {
          if !ids.insert(key.clone()) { key = own.to_lowercase(); }
          let mut row = Game::new("ascendara", format!("{:016x}", stable(&key)), title.as_str(), Launch::Exe {
              path: starts.to_string_lossy().into_owned(), args, cwd: starts.parent().map(|folder| folder.to_string_lossy().into_owned()) });
@@ -2063,7 +2201,7 @@ index 246f355..1f875fb 100644
          installed_at(&mut row, program);
          if !custom { row.install_dir = Some(folder.to_string_lossy().into_owned()); }
          // Its files are being changed: it waits, and Ascendara shows how far it is.
-@@ -650,21 +1620,44 @@ fn ascendara_games(folders: &[PathBuf], handler: Option<&Path>) -> Reading {
+@@ -650,21 +1712,46 @@ fn ascendara_games(folders: &[PathBuf], handler: Option<&Path>) -> Reading {
          } }
          let mut watcher = field(&game, "achievementWatcher").clone();
          if watcher.is_null() { watcher = extra(&folder.join("achievements.ascendara.json")); }
@@ -2100,11 +2238,13 @@ index 246f355..1f875fb 100644
          }).collect();
 -        Some(Found { game: row, list, unlocked: None, total: None, pictures: used.then_some(pictured) })
 +        let mut unlocked_count = None;
-+        if list.is_empty() {
-+            if let Some(app) = app {
-+                if let Some(got) = earned(app, saves) {
++        if let Some(app) = app {
++            if let Some(got) = earned(app, saves) {
++                if list.is_empty() {
 +                    list = listed(&definitions(Some(program)), &got);
 +                    unlocked_count = Some(got.len() as u32).filter(|_| list.is_empty());
++                } else {
++                    list = apply_unlocks_to_schema(list, &got);
 +                }
 +            }
 +        }
@@ -2112,7 +2252,7 @@ index 246f355..1f875fb 100644
      }).collect();
      Ok((found, skipped))
  }
-@@ -737,6 +1730,8 @@ mod tests {
+@@ -737,6 +1824,8 @@ mod tests {
          assert_eq!(silksong.list.iter().map(|one| (one.name.as_str(), one.unlocked, one.secret)).collect::<Vec<_>>(), [("One", true, false), ("Two", false, true)]);
          assert!(!found[1].game.installed && found[1].list.is_empty() && found[1].total == Some(9));
          assert!(matches!(&found[1].game.launch, Launch::Uri { uri } if uri == "hydralauncher://run?shop=epic&objectId=a%20b"));
@@ -2121,7 +2261,7 @@ index 246f355..1f875fb 100644
      }
  
      #[test]
-@@ -831,7 +1826,7 @@ mod tests {
+@@ -831,7 +1920,7 @@ mod tests {
          let own = put(root.0.join("else/own.exe"), "");
          put(games.join("games.json"), json!({"games": [{"game": "Own", "executable": own}, {"game": "Left", "executable": own, "_isDeleted": true}]}));
          let handler = root.0.join(HANDLER);
@@ -2130,7 +2270,7 @@ index 246f355..1f875fb 100644
          assert!(skipped.is_none());
          assert_eq!(found.iter().map(|row| row.game.name.as_str()).collect::<Vec<_>>(), ["Portal", "Own"]);
          let portal = &found[0];
-@@ -840,7 +1835,7 @@ mod tests {
+@@ -840,7 +1929,7 @@ mod tests {
          assert!(starts_for_the_game(&portal.game));
          let args = |row: &Found| match &row.game.launch { Launch::Exe { args, .. } => args[1..].to_vec(), _ => Vec::new() };
          assert_eq!((args(&found[0]), args(&found[1])), (vec!["0".to_owned(), "--shortcut".into()], vec!["1".to_owned(), "--shortcut".into()]));
@@ -2139,7 +2279,7 @@ index 246f355..1f875fb 100644
          assert!(!starts_for_the_game(&alone[0].game) && alone[0].game.id == portal.game.id);
          // Another program, or an update under way, and it is the same game.
          put(games.join("Portal/portal2.exe"), "");
-@@ -848,14 +1843,206 @@ mod tests {
+@@ -848,14 +1937,206 @@ mod tests {
          let cover = put(root.0.join("more/games/Own Two.ascendara.png"), "");
          let own_two = put(root.0.join("else/two.exe"), "");
          put(root.0.join("more/games.json"), json!({"games": [{"game": "Own Two", "executable": own_two}]}));
